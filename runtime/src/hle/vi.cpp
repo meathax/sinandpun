@@ -333,6 +333,7 @@ void AdvanceRetrace(CpuContext* ctx, Clock::time_point retraceStamp, bool servic
         g_vi.lastRetrace = retraceStamp;
         retraceValue = g_vi.retraceCount;
         UpdateSceneLighting(stage);
+        SyncGuestUltrawideState();
         if (stage == 2) aurora_set_water_frame(retraceValue);
         preCb = Memory::Read32(kViPreRetraceCallback);
         postCb = Memory::Read32(kViPostRetraceCallback);

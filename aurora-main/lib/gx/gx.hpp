@@ -463,11 +463,13 @@ enum class OrthoAdjust : uint8_t {
   CenterFit = 1,
   ShiftLeft = 2,
   ShiftRight = 3,
+  PreserveCenter = 4,
 };
 
 void set_viewport_policy(AuroraViewportPolicy policy) noexcept;
 void set_projection_aspect_scale(float scale) noexcept;
-Mat4x4<float> effective_projection(OrthoAdjust orthoAdjust = OrthoAdjust::CenterFit) noexcept;
+Mat4x4<float> effective_projection(OrthoAdjust orthoAdjust = OrthoAdjust::CenterFit,
+                                   float orthoCenterX = 0.f) noexcept;
 void clear_static_texture_cache() noexcept;
 void clear_copy_texture_cache() noexcept;
 void evict_copy_texture(const void* dest) noexcept;

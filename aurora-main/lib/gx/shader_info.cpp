@@ -419,7 +419,8 @@ ShaderInfo build_shader_info(const ShaderConfig& config) noexcept {
   return info;
 }
 
-static void fill_uniform(ByteBuffer& buf, const ShaderInfo& info, OrthoAdjust orthoAdjust) noexcept {
+static void fill_uniform(ByteBuffer& buf, const ShaderInfo& info, OrthoAdjust orthoAdjust,
+                         float orthoCenterX) noexcept {
   buf.reserve_extra(info.uniformSize);
 
   buf.append<f32>(g_gxState.renderViewport.width);
@@ -439,7 +440,7 @@ static void fill_uniform(ByteBuffer& buf, const ShaderInfo& info, OrthoAdjust or
       buf.append<u32>(line_texcoord_mask());
     }
   }
-  auto proj = effective_projection(orthoAdjust);
+  auto proj = effective_projection(orthoAdjust, orthoCenterX);
   if constexpr (UseReversedZ) {
     proj.m2 = proj.m2 * Vec4{-1.f, -1.f, -1.f, -1.f};
   } else {
@@ -557,11 +558,11 @@ static void fill_uniform(ByteBuffer& buf, const ShaderInfo& info, OrthoAdjust or
   }
 }
 
-gfx::Range build_uniform(const ShaderInfo& info, OrthoAdjust orthoAdjust) noexcept {
+gfx::Range build_uniform(const ShaderInfo& info, OrthoAdjust orthoAdjust, float orthoCenterX) noexcept {
   ZoneScoped;
   static ByteBuffer buf;
   buf.clear();
-  fill_uniform(buf, info, orthoAdjust);
+  fill_uniform(buf, info, orthoAdjust, orthoCenterX);
   return gfx::push_uniform(buf.data(), buf.size());
 }
 } // namespace aurora::gx

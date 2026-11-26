@@ -305,7 +305,10 @@ DualAnalog::Rect PictureRect(const MouseSample& ms) {
         const float targetAspect = letterbox ? RuntimeConfigFile::AspectRatioValue(mode) : baseAspect;
         rect = DualAnalog::ContentRect(ms.winW, ms.winH, letterbox, targetAspect);
     }
-    return DualAnalog::CenterFitHorizontal(rect, baseAspect);
+    if (aurora_is_menu_pillarboxed()) {
+        return DualAnalog::CenterFitHorizontal(rect, baseAspect);
+    }
+    return rect;
 }
 
 void ConsumeMouseDelta(float& dx, float& dy) {

@@ -26,6 +26,7 @@ void SetForceAspect(bool enabled);
 inline void SetMkwForceAspect(bool enabled) { SetForceAspect(enabled); }
 float CurrentProjectionAspectScale() noexcept;
 void UpdateDynamicAspectSurface(uint32_t surfaceWidth, uint32_t surfaceHeight);
+void SyncGuestUltrawideState() noexcept;
 inline std::atomic_bool g_dynamicAspectSurfacePending{false};
 
 namespace WindowPlacementPersistence {

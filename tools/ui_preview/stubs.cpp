@@ -21,6 +21,8 @@ namespace AxDspHle { void SetMixWorkerEnabled(bool) {} }
 void SetForceAspect(bool) {}
 void SetDynamicAspectMode(RuntimeConfigFile::AspectRatioMode) {}
 float CurrentProjectionAspectScale() noexcept { return 1.0f; }
+void SyncGuestUltrawideState() noexcept {}
+bool aurora_is_menu_pillarboxed() { return false; }
 
 namespace AimInput {
 void Install() {}

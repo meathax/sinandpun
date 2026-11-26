@@ -71,6 +71,7 @@ using webgpu::g_surface;
 // Last presented picture rectangle as fractions of the surface (left, top, width, height); mouse mapping reads it.
 std::mutex g_presentVpMutex;
 std::optional<std::array<float, 4>> g_presentVp;
+std::atomic_bool g_menuPillarboxed{false};
 
 std::atomic<bool> g_metalfxRequested{false};
 std::atomic<bool> g_metalfxSupported{false};
@@ -660,6 +661,7 @@ void end_frame_gx(imgui::DrawData imguiDrawData, uint64_t reflexFrame) noexcept 
   gx::g_gxState.frameHas16x9MenuOverlay = false;
   const float menuPillarboxScale =
       (menuPillarbox && gx::g_gxState.projectionAspectScale > 1.0001f) ? gx::g_gxState.projectionAspectScale : 1.f;
+  g_menuPillarboxed.store(menuPillarboxScale > 1.0001f, std::memory_order_release);
   const auto surfaceWidth = webgpu::g_graphicsConfig.surfaceConfiguration.width;
   const auto surfaceHeight = webgpu::g_graphicsConfig.surfaceConfiguration.height;
   float presentAspect = 0.f;
@@ -1195,6 +1197,14 @@ bool aurora_get_present_viewport(float* left, float* top, float* width, float* h
 #endif
   (void)left; (void)top; (void)width; (void)height;
   return false;
+}
+
+bool aurora_is_menu_pillarboxed() {
+#ifdef AURORA_ENABLE_GX
+  return aurora::g_menuPillarboxed.load(std::memory_order_acquire);
+#else
+  return false;
+#endif
 }
 
 AuroraWindowSize aurora_get_window_size() {

@@ -273,6 +273,8 @@ SDL_Window* aurora_get_window();
 AuroraWindowSize aurora_get_window_size();
 /** Picture rectangle of the last presented frame as fractions of the window client area (letterbox aware). */
 bool aurora_get_present_viewport(float* left, float* top, float* width, float* height);
+/** True when the last presented ultrawide frame pillarboxed a 16:9 menu with left/right black borders. */
+bool aurora_is_menu_pillarboxed();
 
 AuroraBackend aurora_get_backend();
 const AuroraBackend* aurora_get_available_backends(size_t* count);
