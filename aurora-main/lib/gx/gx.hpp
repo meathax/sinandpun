@@ -407,6 +407,7 @@ struct GXState {
 
   // View state
   AuroraViewportPolicy viewportPolicy = AURORA_VIEWPORT_FIT;
+  float projectionAspectScale = 1.f;
   gfx::Viewport logicalViewport{0.f, 0.f, 640.f, 480.f, 0.f, 1.f};
   gfx::Viewport renderViewport{0.f, 0.f, 640.f, 480.f, 0.f, 1.f};
   gfx::ClipRect logicalScissor{0, 0, 640, 480};
@@ -456,6 +457,8 @@ void initialize() noexcept;
 void shutdown() noexcept;
 void update() noexcept;
 void set_viewport_policy(AuroraViewportPolicy policy) noexcept;
+void set_projection_aspect_scale(float scale) noexcept;
+Mat4x4<float> effective_projection(bool allowOrthoCenterFit = true) noexcept;
 void clear_static_texture_cache() noexcept;
 void clear_copy_texture_cache() noexcept;
 void evict_copy_texture(const void* dest) noexcept;

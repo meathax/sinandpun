@@ -18,10 +18,13 @@
 #include <windows.h>
 #endif
 
-void ConfigureDynamicAspect(bool widescreen, bool forceAspect, uint32_t surfaceWidth, uint32_t surfaceHeight);
+void ConfigureDynamicAspect(RuntimeConfigFile::AspectRatioMode mode, bool widescreen,
+                            uint32_t surfaceWidth, uint32_t surfaceHeight);
+void SetDynamicAspectMode(RuntimeConfigFile::AspectRatioMode mode);
 void SetForceAspect(bool enabled);
-// Donor-era name still called by settings_overlay.cpp; drop once that file uses SetForceAspect.
+// Donor-era name still called by legacy paths; prefer SetAspectRatioMode.
 inline void SetMkwForceAspect(bool enabled) { SetForceAspect(enabled); }
+float CurrentProjectionAspectScale() noexcept;
 void UpdateDynamicAspectSurface(uint32_t surfaceWidth, uint32_t surfaceHeight);
 inline std::atomic_bool g_dynamicAspectSurfacePending{false};
 

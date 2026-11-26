@@ -233,6 +233,17 @@ inline Rect ContentRect(float winW, float winH, bool letterbox, float aspect) {
     return r;
 }
 
+// Centered HUD/reticle sub-rectangle inside an ultrawide picture. When the picture is wider than
+// baseAspect (e.g. 21:9 or 32:9 over a 16:9 game), 2D HUD and reticle draws are center-fitted to
+// baseAspect so mouse aiming stays 1:1 with the rendered reticle.
+inline Rect CenterFitHorizontal(const Rect& picture, float baseAspect) {
+    if (baseAspect <= 0.f || picture.w <= 0.f || picture.h <= 0.f) return picture;
+    const float pictureAspect = picture.w / picture.h;
+    if (pictureAspect <= baseAspect + 0.01f) return picture;
+    const float hudW = picture.h * baseAspect;
+    return {picture.x + (picture.w - hudW) * 0.5f, picture.y, hudW, picture.h};
+}
+
 // Window coordinates -> position inside the picture in [0, 1] (clamped: the cursor outside the picture or the
 // window pins the pointer to the edge).
 inline void WindowToNormalized(const Rect& r, float mx, float my, float& u, float& v) {

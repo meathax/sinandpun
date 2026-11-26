@@ -243,6 +243,21 @@ static void TestMouseMapping() {
     CHECK(Near(wide.h, 1000.f) && Near(wide.w, 1333.3333f, 0.01f) && Near(wide.x, 333.3333f, 0.01f));
     const Rect stretch = ContentRect(1280.f, 720.f, false, 4.f / 3.f);
     CHECK(Near(stretch.w, 1280.f) && Near(stretch.h, 720.f));
+    // 21:9 and 32:9 pictures letterboxed on a 16:9 display: black bars top and bottom.
+    const Rect uw21On16 = ContentRect(1920.f, 1080.f, true, 21.f / 9.f);
+    CHECK(Near(uw21On16.w, 1920.f) && Near(uw21On16.h, 1920.f * 9.f / 21.f, 0.01f) &&
+          Near(uw21On16.x, 0.f) && uw21On16.y > 120.f);
+    const Rect uw32On16 = ContentRect(1920.f, 1080.f, true, 32.f / 9.f);
+    CHECK(Near(uw32On16.w, 1920.f) && Near(uw32On16.h, 540.f) && Near(uw32On16.x, 0.f) && Near(uw32On16.y, 270.f));
+    // 21:9 picture pillarboxed on a 32:9 display: black bars left and right.
+    const Rect uw21On32 = ContentRect(5120.f, 1440.f, true, 21.f / 9.f);
+    CHECK(Near(uw21On32.h, 1440.f) && Near(uw21On32.w, 3360.f, 0.01f) && Near(uw21On32.x, 880.f, 0.01f) &&
+          Near(uw21On32.y, 0.f));
+    // Ultrawide HUD center-fit keeps mouse aiming 1:1 with the centered 16:9 reticle layer.
+    const Rect hud32 = CenterFitHorizontal(uw32On16, 16.f / 9.f);
+    CHECK(Near(hud32.w, 960.f) && Near(hud32.h, 540.f) && Near(hud32.x, 480.f) && Near(hud32.y, 270.f));
+    const Rect hud16 = CenterFitHorizontal(Rect{0.f, 0.f, 1920.f, 1080.f}, 16.f / 9.f);
+    CHECK(Near(hud16.w, 1920.f) && Near(hud16.h, 1080.f) && Near(hud16.x, 0.f) && Near(hud16.y, 0.f));
     float u = 0.f, v = 0.f;
     WindowToNormalized(r, 800.f, 600.f, u, v);
     CHECK(Near(u, 0.5f) && Near(v, 0.5f));

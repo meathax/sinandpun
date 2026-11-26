@@ -4,6 +4,7 @@
 #include "audio_backend.h"
 #include "gx_worker.h"
 #include "input_bindings.h"
+#include "runtime_config.h"
 #include "steam_input_layout.h"
 #include "wiimote_host.h"
 
@@ -18,6 +19,8 @@
 extern "C" void PAD_HLE_SetRumbleEnabled(bool) {}
 namespace AxDspHle { void SetMixWorkerEnabled(bool) {} }
 void SetForceAspect(bool) {}
+void SetDynamicAspectMode(RuntimeConfigFile::AspectRatioMode) {}
+float CurrentProjectionAspectScale() noexcept { return 1.0f; }
 
 namespace AimInput {
 void Install() {}

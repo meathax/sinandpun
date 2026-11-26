@@ -160,6 +160,43 @@ int main() {
                      "legacy force_16_9 overrode force_aspect")) return 1;
     }
     {
+        std::istringstream input("[video]\naspect_ratio = \"21:9\"\n");
+        const RuntimeUserConfig config = RuntimeConfigFile::ParseConfig(input, "ultrawide-21-9.toml");
+        if (!Require(config.aspectRatio == std::optional<std::string>{"21:9"} &&
+                         config.forceAspect == std::optional<bool>{true} &&
+                         config.widescreen == std::optional<bool>{true},
+                     "21:9 aspect_ratio setting was not loaded")) return 1;
+    }
+    {
+        std::istringstream input("[video]\naspect_ratio = \"32:9\"\n");
+        const RuntimeUserConfig config = RuntimeConfigFile::ParseConfig(input, "ultrawide-32-9.toml");
+        if (!Require(config.aspectRatio == std::optional<std::string>{"32:9"} &&
+                         config.forceAspect == std::optional<bool>{true} &&
+                         config.widescreen == std::optional<bool>{true},
+                     "32:9 aspect_ratio setting was not loaded")) return 1;
+    }
+    {
+        std::istringstream input("[video]\nwidescreen = true\naspect_ratio = \"4:3\"\n");
+        const RuntimeUserConfig config = RuntimeConfigFile::ParseConfig(input, "aspect-4-3.toml");
+        if (!Require(config.aspectRatio == std::optional<std::string>{"4:3"} &&
+                         config.forceAspect == std::optional<bool>{true} &&
+                         config.widescreen == std::optional<bool>{false},
+                     "4:3 aspect_ratio did not override widescreen")) return 1;
+    }
+    {
+        std::istringstream input("[video]\naspect_ratio = \"FILL\"\n");
+        const RuntimeUserConfig config = RuntimeConfigFile::ParseConfig(input, "aspect-fill.toml");
+        if (!Require(config.aspectRatio == std::optional<std::string>{"fill"} &&
+                         config.forceAspect == std::optional<bool>{false},
+                     "fill aspect_ratio was not normalized")) return 1;
+    }
+    {
+        std::istringstream input("[video]\naspect_ratio = \"100:1\"\nforce_aspect = true\n");
+        const RuntimeUserConfig config = RuntimeConfigFile::ParseConfig(input, "aspect-invalid.toml");
+        if (!Require(!config.aspectRatio && config.forceAspect == std::optional<bool>{true},
+                     "invalid aspect_ratio was accepted")) return 1;
+    }
+    {
         std::istringstream input("[controller]\nmotion_trick = true\nmotion_trick_sensitivity = 5\n");
         const RuntimeUserConfig config = RuntimeConfigFile::ParseConfig(input, "motion.toml");
         if (!Require(config.motionTrick == std::optional<bool>{true} &&

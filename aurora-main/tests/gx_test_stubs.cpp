@@ -292,6 +292,7 @@ bool has_replacement(const GXTexObj_&, const GXTlutObj_&) noexcept { return fals
 namespace aurora::window {
 AuroraWindowSize get_window_size() { return {640, 480, 640, 480, 640, 480, 1.0f}; }
 void set_frame_buffer_aspect_fit(bool) {}
+void set_forced_aspect_ratio(float) {}
 } // namespace aurora::window
 
 // --- WebGPU C API stubs (prevent linker errors from wgpu:: destructors) ---

@@ -1691,10 +1691,18 @@ int RuntimeMain(int argc, char** argv) {
         auroraConfig.logCallback = &RuntimeAuroraLogCallback;
         auroraConfig.logLevel = LOG_DEBUG;
         RuntimeConfigFile::MigrateLegacyForceAspect();
+        const RuntimeConfigFile::AspectRatioMode aspectMode = RuntimeConfigFile::AspectRatio();
         const bool configWidescreen = RuntimeConfigFile::WidescreenEnabled(true);
-        const bool forceAspect = RuntimeConfigFile::ForceAspectEnabled();
+        const bool forceAspect = RuntimeConfigFile::AspectRatioForcesBlackBars(aspectMode);
         auroraConfig.windowWidth = configWidescreen ? 854 : 640;
         auroraConfig.windowHeight = 480;
+        if (aspectMode == RuntimeConfigFile::AspectRatioMode::Ratio21x9) {
+            auroraConfig.windowWidth = 1120;
+            auroraConfig.windowHeight = 480;
+        } else if (aspectMode == RuntimeConfigFile::AspectRatioMode::Ratio32x9) {
+            auroraConfig.windowWidth = 1280;
+            auroraConfig.windowHeight = 360;
+        }
         auroraConfig.windowWidth = RuntimeConfigFile::WindowWidth(auroraConfig.windowWidth);
         auroraConfig.windowHeight = RuntimeConfigFile::WindowHeight(auroraConfig.windowHeight);
         auroraConfig.hasWindowPosition = RuntimeConfigFile::WindowPosition(
@@ -1716,7 +1724,7 @@ int RuntimeMain(int argc, char** argv) {
         auroraConfig.maxTextureAnisotropy = static_cast<uint16_t>(RuntimeConfigFile::EnhancementsEnabled() ? SystemSettings::Get().anisotropy : 1);
         auroraConfig.desiredBackend = BACKEND_AUTO;
         const float resolutionMultiplier = RuntimeConfigFile::ResolutionMultiplier();
-        ConfigureDynamicAspect(configWidescreen, forceAspect,
+        ConfigureDynamicAspect(aspectMode, configWidescreen,
                                   auroraConfig.windowWidth, auroraConfig.windowHeight);
         VISetFrameBufferScale(resolutionMultiplier);
         // One table for both directions. RuntimeConfigFile::IsSupportedGraphicsApi
@@ -1816,16 +1824,40 @@ int RuntimeMain(int argc, char** argv) {
             SteamInputLayout::Initialize(RuntimeConfigFile::SteamInputOverrideEnabled(),
                                          RuntimeConfigFile::SteamInputAppId());
         }
+        const char* viewportPolicyLabel = "stretch";
+        const char* presentAspectLabel = "surface";
+        switch (aspectMode) {
+        case RuntimeConfigFile::AspectRatioMode::Ratio4x3:
+            viewportPolicyLabel = "fit";
+            presentAspectLabel = "4:3";
+            break;
+        case RuntimeConfigFile::AspectRatioMode::Ratio16x9:
+            viewportPolicyLabel = "16:9";
+            presentAspectLabel = "16:9";
+            break;
+        case RuntimeConfigFile::AspectRatioMode::Ratio21x9:
+            viewportPolicyLabel = "21:9";
+            presentAspectLabel = "21:9";
+            break;
+        case RuntimeConfigFile::AspectRatioMode::Ratio32x9:
+            viewportPolicyLabel = "32:9";
+            presentAspectLabel = "32:9";
+            break;
+        case RuntimeConfigFile::AspectRatioMode::Fill:
+            viewportPolicyLabel = "stretch";
+            presentAspectLabel = "surface";
+            break;
+        }
         RT_LOG(RT_TAG_CONFIG) << "video.widescreen=" << (configWidescreen ? "true" : "false")
                   << " force_aspect=" << (forceAspect ? "true" : "false")
+                  << " aspect_ratio=" << RuntimeConfigFile::FormatAspectRatioMode(aspectMode)
                   << " SCGetAspectRatio=" << (configWidescreen ? 1 : 0)
                   << " resolutionMultiplier=" << resolutionMultiplier
                   << " window=" << auroraInfo.windowSize.width << "x" << auroraInfo.windowSize.height
                   << " native=" << auroraInfo.windowSize.native_fb_width << "x"
                   << auroraInfo.windowSize.native_fb_height
-                  << " viewportPolicy=" << (forceAspect ? (configWidescreen ? "16:9" : "fit") : "stretch")
-                  << " presentAspect="
-                  << (forceAspect ? (configWidescreen ? "16:9" : "4:3") : "surface")
+                  << " viewportPolicy=" << viewportPolicyLabel
+                  << " presentAspect=" << presentAspectLabel
                   << std::endl;
         g_auroraInitialized.store(true, std::memory_order_release);
         GxWorker::SetWaitCallback(ServiceGuestTimingDuringAuroraFrameWait);

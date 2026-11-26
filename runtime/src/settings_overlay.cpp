@@ -173,6 +173,7 @@ bool g_disableCopyFilter = RuntimeConfigFile::DisableCopyFilter(true);
 bool g_showFps = RuntimeConfigFile::ShowFps(true);
 bool g_forceAspect = RuntimeConfigFile::ForceAspectEnabled();
 bool g_widescreen = RuntimeConfigFile::WidescreenEnabled(true);
+RuntimeConfigFile::AspectRatioMode g_aspectMode = RuntimeConfigFile::AspectRatio();
 std::array<int32_t, PAD_MAX_CONTROLLERS> g_configuredControllerIndices = [] {
     std::array<int32_t, PAD_MAX_CONTROLLERS> indices{};
     indices.fill(std::numeric_limits<int32_t>::min());
@@ -437,20 +438,21 @@ struct DisplayState {
     bool vsync;
     bool forceAspect;
     bool widescreen;
+    RuntimeConfigFile::AspectRatioMode aspectMode;
     uint32_t windowWidth;
     uint32_t windowHeight;
 
     bool operator==(const DisplayState& o) const {
         return mode == o.mode && resolution == o.resolution && interpolation == o.interpolation &&
                vsync == o.vsync && forceAspect == o.forceAspect && widescreen == o.widescreen &&
-               windowWidth == o.windowWidth && windowHeight == o.windowHeight;
+               aspectMode == o.aspectMode && windowWidth == o.windowWidth && windowHeight == o.windowHeight;
     }
 };
 
 DisplayState CurrentDisplay() {
     const AuroraWindowSize size = aurora_get_window_size();
     return {g_displayMode, g_resolutionScale, g_frameInterpolationMode, g_vsync, g_forceAspect, g_widescreen,
-            size.width, size.height};
+            g_aspectMode, size.width, size.height};
 }
 
 DisplayState g_applied = CurrentDisplay();
@@ -583,8 +585,8 @@ void ApplyDisplay(const DisplayState& next, bool capChanged = false) {
     if (next.vsync != g_applied.vsync) {
         aurora_enable_vsync(next.vsync);
     }
-    if (next.forceAspect != g_applied.forceAspect) {
-        SetForceAspect(next.forceAspect);
+    if (next.aspectMode != g_applied.aspectMode || next.forceAspect != g_applied.forceAspect) {
+        SetDynamicAspectMode(next.aspectMode);
     }
     g_displayMode = static_cast<int>(aurora_get_display_mode());
     g_resolutionScale = next.resolution;
@@ -592,6 +594,7 @@ void ApplyDisplay(const DisplayState& next, bool capChanged = false) {
     g_vsync = next.vsync;
     g_forceAspect = next.forceAspect;
     g_widescreen = next.widescreen;
+    g_aspectMode = next.aspectMode;
     g_applied = CurrentDisplay();
 }
 
@@ -601,8 +604,7 @@ void PersistDisplay(const DisplayState& s) {
     const FrameRateItem& rate = kFrameRates[static_cast<size_t>(s.interpolation)];
     RuntimeConfigFile::SetFrameRate({rate.kind, rate.fps});
     RuntimeConfigFile::SetVsync(s.vsync);
-    RuntimeConfigFile::SetForceAspect(s.forceAspect);
-    RuntimeConfigFile::SetWidescreen(s.widescreen);
+    RuntimeConfigFile::SetAspectRatioMode(s.aspectMode);
     RuntimeConfigFile::SetWindowSize(s.windowWidth, s.windowHeight);
 }
 
@@ -1014,6 +1016,7 @@ void ResetDisplayPage() {
     next.vsync = false;
     next.forceAspect = false;
     next.widescreen = true;
+    next.aspectMode = RuntimeConfigFile::AspectRatioMode::Fill;
     ApplyAndPersistDisplay(next);
     g_vrrMode = static_cast<int>(AURORA_VRR_AUTO);
     g_vrrMargin = 3.0f;
@@ -1207,9 +1210,11 @@ struct WindowSizeItem {
     int width;
     int height;
 };
-constexpr std::array<WindowSizeItem, 7> kWindowSizes = {{
+constexpr std::array<WindowSizeItem, 11> kWindowSizes = {{
     {"854 x 480", 854, 480}, {"1280 x 720", 1280, 720}, {"1600 x 900", 1600, 900}, {"1920 x 1080", 1920, 1080},
-    {"2560 x 1440", 2560, 1440}, {"960 x 720 (4:3)", 960, 720}, {"1440 x 1080 (4:3)", 1440, 1080},
+    {"2560 x 1440", 2560, 1440}, {"2560 x 1080 (21:9)", 2560, 1080}, {"3440 x 1440 (21:9)", 3440, 1440},
+    {"3840 x 1080 (32:9)", 3840, 1080}, {"5120 x 1440 (32:9)", 5120, 1440},
+    {"960 x 720 (4:3)", 960, 720}, {"1440 x 1080 (4:3)", 1440, 1080},
 }};
 
 void BuildDisplayPage(ListView& v) {
@@ -1311,16 +1316,16 @@ void BuildDisplayPage(ListView& v) {
     }
 
     v.Section("Picture");
-    static constexpr const char* kAspects[] = {"4:3 (black bars)", "16:9 (black bars)", "Fill window"};
-    int aspect = !next.forceAspect ? 2 : (next.widescreen ? 1 : 0);
-    if (v.Choice("Aspect ratio", &aspect, kAspects, 3, 2,
-                 "Black bars or stretch apply now. The game reads its 4:3 or 16:9 layout at launch.",
+    static constexpr const char* kAspects[] = {
+        "4:3 (black bars)", "16:9 (black bars)", "21:9 (black bars)", "32:9 (black bars)", "Fill window"};
+    int aspect = static_cast<int>(next.aspectMode);
+    if (v.Choice("Aspect ratio", &aspect, kAspects, 5, static_cast<int>(RuntimeConfigFile::AspectRatioMode::Fill),
+                 "21:9 and 32:9 widen the 3D view with top/bottom black bars on 16:9 displays. 16:9, 21:9, 32:9 and Fill apply now; 4:3 layout applies on next launch.",
                  game_ui::kRowConfirm) & kChanged) {
-        if (aspect == 2) {
-            next.forceAspect = false;
-        } else {
-            next.forceAspect = true;
-            next.widescreen = aspect == 1;
+        next.aspectMode = static_cast<RuntimeConfigFile::AspectRatioMode>(aspect);
+        next.forceAspect = RuntimeConfigFile::AspectRatioForcesBlackBars(next.aspectMode);
+        if (next.aspectMode != RuntimeConfigFile::AspectRatioMode::Fill) {
+            next.widescreen = RuntimeConfigFile::AspectRatioUsesWidescreen(next.aspectMode);
         }
     }
     int filter = g_graphicsDraft.scalingFilter;

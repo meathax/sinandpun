@@ -35,6 +35,7 @@
 struct RuntimeUserConfig {
     std::optional<bool> widescreen;
     std::optional<bool> forceAspect;
+    std::optional<std::string> aspectRatio;
     bool legacyForceAspect = false;
     std::optional<int32_t> windowPosX;
     std::optional<int32_t> windowPosY;
@@ -196,6 +197,60 @@ inline std::optional<std::filesystem::path> ProcessArgumentDataDirectory() {
 }
 
 inline constexpr const char* kConfigFileName = "Config.toml";
+
+enum class AspectRatioMode {
+    Ratio4x3 = 0,
+    Ratio16x9 = 1,
+    Ratio21x9 = 2,
+    Ratio32x9 = 3,
+    Fill = 4,
+};
+
+inline std::optional<AspectRatioMode> ParseAspectRatioMode(std::string_view value) {
+    std::string lower;
+    lower.reserve(value.size());
+    for (const char ch : value) {
+        if (!std::isspace(static_cast<unsigned char>(ch))) {
+            lower.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(ch))));
+        }
+    }
+    if (lower == "4:3") return AspectRatioMode::Ratio4x3;
+    if (lower == "16:9") return AspectRatioMode::Ratio16x9;
+    if (lower == "21:9") return AspectRatioMode::Ratio21x9;
+    if (lower == "32:9") return AspectRatioMode::Ratio32x9;
+    if (lower == "fill") return AspectRatioMode::Fill;
+    return std::nullopt;
+}
+
+inline const char* FormatAspectRatioMode(AspectRatioMode mode) {
+    switch (mode) {
+    case AspectRatioMode::Ratio4x3: return "4:3";
+    case AspectRatioMode::Ratio16x9: return "16:9";
+    case AspectRatioMode::Ratio21x9: return "21:9";
+    case AspectRatioMode::Ratio32x9: return "32:9";
+    case AspectRatioMode::Fill: return "fill";
+    }
+    return "fill";
+}
+
+inline float AspectRatioValue(AspectRatioMode mode) {
+    switch (mode) {
+    case AspectRatioMode::Ratio4x3: return 4.0f / 3.0f;
+    case AspectRatioMode::Ratio16x9: return 16.0f / 9.0f;
+    case AspectRatioMode::Ratio21x9: return 21.0f / 9.0f;
+    case AspectRatioMode::Ratio32x9: return 32.0f / 9.0f;
+    case AspectRatioMode::Fill: return 0.0f;
+    }
+    return 0.0f;
+}
+
+inline bool AspectRatioUsesWidescreen(AspectRatioMode mode) {
+    return mode != AspectRatioMode::Ratio4x3;
+}
+
+inline bool AspectRatioForcesBlackBars(AspectRatioMode mode) {
+    return mode != AspectRatioMode::Fill;
+}
 // Game-specific so this port never shares Config.toml, Game/ or NAND/ with another WiiCompiled-based
 // port: a foreign Game/ folder booted that game's main.dol against this game's translated code.
 inline constexpr const char* kApplicationDirectoryName = "SinAndPunishmentRecomp";
@@ -614,6 +669,8 @@ inline void EnsureConfigFile() {
               "[video]\n"
               "widescreen = true\n"
               "force_aspect = false\n"
+              "# Aspect ratio: \"4:3\", \"16:9\", \"21:9\", \"32:9\", or \"fill\" (fill window).\n"
+              "aspect_ratio = \"fill\"\n"
               "resolution_multiplier = 0.0\n"
               "# Presentation rate: \"original\" (60), \"display\" (match the monitor), \"uncapped\" or an fps\n"
               "# number such as 90/120/144/165/180/240. Game logic, physics and audio stay at 60 Hz.\n"
@@ -761,7 +818,19 @@ inline RuntimeUserConfig ParseConfigDocument(const toml::value& document) {
 
     config.widescreen = FindConfigValue<bool>(document, "video", "widescreen");
     config.forceAspect = FindConfigValue<bool>(document, "video", "force_aspect");
-    if (!config.forceAspect) {
+    if (auto value = FindConfigValue<std::string>(document, "video", "aspect_ratio")) {
+        if (const auto parsed = ParseAspectRatioMode(*value)) {
+            config.aspectRatio = FormatAspectRatioMode(*parsed);
+            config.forceAspect = AspectRatioForcesBlackBars(*parsed);
+            if (*parsed != AspectRatioMode::Fill) {
+                config.widescreen = AspectRatioUsesWidescreen(*parsed);
+            }
+        } else {
+            std::cerr << "[runtime] Unknown video.aspect_ratio=\"" << *value
+                      << "\", ignoring" << std::endl;
+        }
+    }
+    if (!config.aspectRatio && !config.forceAspect) {
         // Legacy key; it always forced a 16:9 game.
         config.forceAspect = FindConfigValue<bool>(document, "video", "force_16_9");
         config.legacyForceAspect = config.forceAspect.has_value();
@@ -1439,6 +1508,18 @@ inline bool ForceAspectEnabled(bool fallback = false) {
     return Get().forceAspect.value_or(fallback);
 }
 
+inline AspectRatioMode AspectRatio() {
+    if (Get().aspectRatio) {
+        if (const auto parsed = ParseAspectRatioMode(*Get().aspectRatio)) {
+            return *parsed;
+        }
+    }
+    if (!ForceAspectEnabled()) {
+        return AspectRatioMode::Fill;
+    }
+    return WidescreenEnabled(true) ? AspectRatioMode::Ratio16x9 : AspectRatioMode::Ratio4x3;
+}
+
 inline bool SetForceAspect(bool value) {
     Mutable().forceAspect = value;
     return WriteSetting("video", "force_aspect", value ? "true" : "false");
@@ -1447,6 +1528,20 @@ inline bool SetForceAspect(bool value) {
 // The in-memory value stays as booted; SCGetAspectRatio must not change mid-session.
 inline bool SetWidescreen(bool value) {
     return WriteSetting("video", "widescreen", value ? "true" : "false");
+}
+
+inline bool SetAspectRatioMode(AspectRatioMode mode) {
+    const std::string formatted = FormatAspectRatioMode(mode);
+    const bool force = AspectRatioForcesBlackBars(mode);
+    Mutable().aspectRatio = formatted;
+    Mutable().forceAspect = force;
+    const bool wroteAspect = WriteSetting("video", "aspect_ratio", FormatString(formatted));
+    const bool wroteForce = WriteSetting("video", "force_aspect", force ? "true" : "false");
+    const bool wroteWide = mode == AspectRatioMode::Fill
+                               ? true
+                               : WriteSetting("video", "widescreen",
+                                              AspectRatioUsesWidescreen(mode) ? "true" : "false");
+    return wroteAspect && wroteForce && wroteWide;
 }
 
 // Rewrites a legacy force_16_9 as force_aspect plus the widescreen it implied.
@@ -1757,6 +1852,9 @@ inline void LogLoadedConfig() {
             std::cout << " loaded";
             if (config.widescreen) {
                 std::cout << " widescreen=" << (*config.widescreen ? "true" : "false");
+            }
+            if (config.aspectRatio) {
+                std::cout << " aspect_ratio=" << *config.aspectRatio;
             }
             if (config.windowWidth || config.windowHeight) {
                 std::cout << " window=" << config.windowWidth.value_or(0) << "x"
