@@ -408,6 +408,8 @@ struct GXState {
   // View state
   AuroraViewportPolicy viewportPolicy = AURORA_VIEWPORT_FIT;
   float projectionAspectScale = 1.f;
+  bool frameHas16x9MenuOverlay = false;
+  bool prevFrameHad16x9MenuOverlay = false;
   gfx::Viewport logicalViewport{0.f, 0.f, 640.f, 480.f, 0.f, 1.f};
   gfx::Viewport renderViewport{0.f, 0.f, 640.f, 480.f, 0.f, 1.f};
   gfx::ClipRect logicalScissor{0, 0, 640, 480};
@@ -456,9 +458,16 @@ struct ShaderInfo;
 void initialize() noexcept;
 void shutdown() noexcept;
 void update() noexcept;
+enum class OrthoAdjust : uint8_t {
+  FullScreen = 0,
+  CenterFit = 1,
+  ShiftLeft = 2,
+  ShiftRight = 3,
+};
+
 void set_viewport_policy(AuroraViewportPolicy policy) noexcept;
 void set_projection_aspect_scale(float scale) noexcept;
-Mat4x4<float> effective_projection(bool allowOrthoCenterFit = true) noexcept;
+Mat4x4<float> effective_projection(OrthoAdjust orthoAdjust = OrthoAdjust::CenterFit) noexcept;
 void clear_static_texture_cache() noexcept;
 void clear_copy_texture_cache() noexcept;
 void evict_copy_texture(const void* dest) noexcept;

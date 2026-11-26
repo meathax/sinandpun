@@ -295,7 +295,7 @@ void set_projection_aspect_scale(float scale) noexcept {
   sPendingProjectionAspectScale.store(normalized, std::memory_order_release);
 }
 
-Mat4x4<float> effective_projection(bool allowOrthoCenterFit) noexcept {
+Mat4x4<float> effective_projection(OrthoAdjust orthoAdjust) noexcept {
   auto proj = g_gxState.proj;
   const float scale = g_gxState.projectionAspectScale;
   if (!(scale > 1.0001f) || gfx::is_offscreen()) {
@@ -312,9 +312,15 @@ Mat4x4<float> effective_projection(bool allowOrthoCenterFit) noexcept {
   }
   if (g_gxState.projType == GX_PERSPECTIVE) {
     proj.m0[0] /= scale;
-  } else if (allowOrthoCenterFit) {
+  } else if (orthoAdjust != OrthoAdjust::FullScreen) {
+    const float edgeShift = 1.f - (1.f / scale);
     proj.m0[0] /= scale;
     proj.m0[3] /= scale;
+    if (orthoAdjust == OrthoAdjust::ShiftLeft) {
+      proj.m0[3] -= edgeShift;
+    } else if (orthoAdjust == OrthoAdjust::ShiftRight) {
+      proj.m0[3] += edgeShift;
+    }
   }
   return proj;
 }

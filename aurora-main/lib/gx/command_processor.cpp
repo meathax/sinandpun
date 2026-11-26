@@ -153,7 +153,7 @@ struct DrawCache {
   uint32_t interpUniformBase = UINT32_MAX;
   u32 interpCurrentMatrix = 0;
   bool interpRecorded = false;
-  bool lastOrthoCenterFit = true;
+  OrthoAdjust lastOrthoAdjust = OrthoAdjust::CenterFit;
 };
 DrawCache sDrawCache;
 
@@ -182,20 +182,26 @@ uint32_t read_pos_scalar_bits(const uint8_t* p, unsigned bytes, bool le) noexcep
   return *p;
 }
 
-// Untextured full-width ortho quads (fades, flashes, cutscene letterbox bars, dim overlays)
-// must span the entire ultrawide surface rather than stopping at the centered 16:9 HUD zone.
-bool is_fullscreen_untextured_ortho_quad(const ShaderConfig& config, const uint8_t* sourceVertices,
-                                         u16 vtxCount) noexcept {
-  if (sourceVertices == nullptr || vtxCount < 3 || vtxCount > 6 || config.vtxStride == 0) {
-    return false;
+struct OrthoNdcBounds {
+  bool valid = false;
+  bool axisAligned = true;
+  float minX = 1e9f;
+  float maxX = -1e9f;
+  float minY = 1e9f;
+  float maxY = -1e9f;
+};
+
+OrthoNdcBounds compute_ortho_ndc_bounds(const ShaderConfig& config, const uint8_t* sourceVertices,
+                                        u16 vtxCount) noexcept {
+  OrthoNdcBounds out{};
+  if (sourceVertices == nullptr || vtxCount < 3 || vtxCount > 256 || config.vtxStride == 0) {
+    return out;
   }
   const auto& posAttr = config.attrs[GX_VA_POS];
   if (posAttr.attrType == GX_NONE || posAttr.cnt < 2) {
-    return false;
+    return out;
   }
   const unsigned bytes = posAttr.compType == GX_F32 ? 4 : (posAttr.compType == GX_S16 || posAttr.compType == GX_U16 ? 2 : 1);
-  float minX = 1e9f;
-  float maxX = -1e9f;
   for (u16 i = 0; i < vtxCount; ++i) {
     const uint8_t* vertex = sourceVertices + size_t(i) * config.vtxStride;
     uint32_t matrix = g_gxState.currentPnMtx;
@@ -203,7 +209,11 @@ bool is_fullscreen_untextured_ortho_quad(const ShaderConfig& config, const uint8
       matrix = (vertex[config.attrs[GX_VA_PNMTXIDX].offset] & 63u) / 3u;
     }
     if (matrix >= MaxPnMtx) {
-      return false;
+      return {};
+    }
+    const auto& mv = g_gxState.pnMtx[matrix].pos;
+    if (std::abs(mv.m0[1]) > 1e-4f || std::abs(mv.m1[0]) > 1e-4f) {
+      out.axisAligned = false;
     }
     const uint8_t* p = vertex + posAttr.offset;
     bool le = false;
@@ -212,7 +222,7 @@ bool is_fullscreen_untextured_ortho_quad(const ShaderConfig& config, const uint8
       const auto& array = g_gxState.arrays[GX_VA_POS];
       const uint64_t offset = uint64_t(index) * posAttr.stride;
       if (!array.data || offset + uint64_t(posAttr.cnt) * bytes > array.size) {
-        return false;
+        return {};
       }
       p = static_cast<const uint8_t*>(array.data) + offset;
       le = posAttr.le;
@@ -240,32 +250,78 @@ bool is_fullscreen_untextured_ortho_quad(const ShaderConfig& config, const uint8
         value = std::ldexp(value, -int(posAttr.frac));
       }
       if (!std::isfinite(value)) {
-        return false;
+        return {};
       }
       pos[c] = value;
     }
-    const auto& mv = g_gxState.pnMtx[matrix].pos;
     const float vx = mv.m0[0] * pos[0] + mv.m0[1] * pos[1] + mv.m0[2] * pos[2] + mv.m0[3];
+    const float vy = mv.m1[0] * pos[0] + mv.m1[1] * pos[1] + mv.m1[2] * pos[2] + mv.m1[3];
     const float ndcX = g_gxState.proj.m0[0] * vx + g_gxState.proj.m0[3];
-    if (!std::isfinite(ndcX)) {
-      return false;
+    const float ndcY = g_gxState.proj.m1[1] * vy + g_gxState.proj.m1[3];
+    if (!std::isfinite(ndcX) || !std::isfinite(ndcY)) {
+      return {};
     }
-    minX = std::min(minX, ndcX);
-    maxX = std::max(maxX, ndcX);
+    out.minX = std::min(out.minX, ndcX);
+    out.maxX = std::max(out.maxX, ndcX);
+    out.minY = std::min(out.minY, ndcY);
+    out.maxY = std::max(out.maxY, ndcY);
   }
-  return minX <= -0.95f && maxX >= 0.95f;
+  out.valid = true;
+  return out;
 }
 
-bool should_center_fit_ortho_draw(const ShaderConfig& config, const ShaderInfo& info, const uint8_t* sourceVertices,
-                                  u16 vtxCount) noexcept {
+OrthoAdjust classify_ortho_draw(const ShaderConfig& config, const ShaderInfo& info, const uint8_t* sourceVertices,
+                                u16 vtxCount) noexcept {
   if (ortho_samples_efb_copy(info)) {
-    return false;
+    return OrthoAdjust::FullScreen;
   }
-  if (!info.sampledTextures.any() && !info.sampledIndTextures.any() &&
-      is_fullscreen_untextured_ortho_quad(config, sourceVertices, vtxCount)) {
-    return false;
+  const bool textured = info.sampledTextures.any() || info.sampledIndTextures.any();
+  const OrthoNdcBounds b = compute_ortho_ndc_bounds(config, sourceVertices, vtxCount);
+  if (!b.valid) {
+    return OrthoAdjust::CenterFit;
   }
-  return true;
+  const bool fullWidth = b.minX <= -0.95f && b.maxX >= 0.95f;
+  if (!textured) {
+    // Untextured full-width quads (fades, flashes, cutscene letterbox bars, dim overlays)
+    // span the entire ultrawide surface (unless clipped by menu 16:9 pillarbox at present).
+    if (vtxCount <= 6 && fullWidth) {
+      return OrthoAdjust::FullScreen;
+    }
+  } else if (fullWidth && !gfx::is_offscreen()) {
+    // Full-width textured 2D panels/backgrounds (main menu, pause menu, file select, rankings,
+    // title/result cards) trigger 16:9 pillarboxing with black borders left and right.
+    g_gxState.frameHas16x9MenuOverlay = true;
+    return OrthoAdjust::CenterFit;
+  }
+
+  // While a 16:9 menu is active, keep all 2D draws inside the centered 16:9 frame.
+  if (g_gxState.frameHas16x9MenuOverlay || g_gxState.prevFrameHad16x9MenuOverlay) {
+    return OrthoAdjust::CenterFit;
+  }
+
+  // Gameplay HUD edge-anchoring: move corner HUD groups outward to match 16:9 edge margins
+  // while keeping the aiming reticle, rotated markers, and centered elements center-fitted.
+  const float height = b.maxY - b.minY;
+  const float centerX = 0.5f * (b.minX + b.maxX);
+  if (b.axisAligned && height > 0.f && height <= 0.30f) {
+    // Top-left HUD: (Y) - Help, TIME label, TIME progress bar
+    if (b.minY >= 0.56f && centerX <= -0.10f) {
+      return OrthoAdjust::ShiftLeft;
+    }
+    // Top-right HUD: SCORE, score digits, timer digits, MULTIPLIER, xN.N
+    if ((b.minY >= 0.56f && b.minX >= 0.05f) || (b.minY >= 0.30f && b.maxY <= 0.65f && b.minX >= 0.45f)) {
+      return OrthoAdjust::ShiftRight;
+    }
+    // Bottom-left HUD: player name (ISA/KACHI), HP numbers, health bar
+    if (b.maxY <= -0.60f && centerX < 0.0f && b.maxX < 0.15f) {
+      return OrthoAdjust::ShiftLeft;
+    }
+    // Bottom-right HUD: Destroyed label and counter
+    if (b.maxY <= -0.60f && b.minX >= 0.15f) {
+      return OrthoAdjust::ShiftRight;
+    }
+  }
+  return OrthoAdjust::CenterFit;
 }
 
 struct PnMtxUsage {
@@ -695,12 +751,12 @@ static void push_gx_draw(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, gfx::Rang
   if (directParticles && !nativeScene && frame_interpolation_active() && state.projType == GX_PERSPECTIVE)
     audit_note_direct_particle_draw();
   const bool indexedMatrices = state.vtxDesc[GX_VA_PNMTXIDX] != GX_NONE;
-  const bool allowOrthoCenterFit =
+  const OrthoAdjust orthoAdjust =
       (orthoDraw && state.projectionAspectScale > 1.0001f)
-          ? should_center_fit_ortho_draw(cache.config.shaderConfig, cache.shaderInfo, sourceVertices, vtxCount)
-          : true;
+          ? classify_ortho_draw(cache.config.shaderConfig, cache.shaderInfo, sourceVertices, vtxCount)
+          : OrthoAdjust::CenterFit;
   bool uniformValid = (state.dirty & DirtyUniform) == 0 && cache.uniformRange.size != 0 &&
-                      (!orthoDraw || allowOrthoCenterFit == cache.lastOrthoCenterFit);
+                      (!orthoDraw || orthoAdjust == cache.lastOrthoAdjust);
   if (uniformValid && interpolate != cache.interpRecorded)
     uniformValid = false;
   // A block holds one interpolated live matrix, so each live matrix gets its own block.
@@ -717,8 +773,8 @@ static void push_gx_draw(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, gfx::Rang
     usage = pn_mtx_usage(vertices, vtxCount, vtxStride);
   }
   if (!uniformValid) {
-    cache.uniformRange = build_uniform(cache.shaderInfo, allowOrthoCenterFit);
-    cache.lastOrthoCenterFit = allowOrthoCenterFit;
+    cache.uniformRange = build_uniform(cache.shaderInfo, orthoAdjust);
+    cache.lastOrthoAdjust = orthoAdjust;
     state.dirty &= ~DirtyUniform;
     cache.interpUniformBase = UINT32_MAX;
     cache.interpRecorded = false;

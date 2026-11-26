@@ -1290,7 +1290,7 @@ bool note_projection_draw(bool orthographic) noexcept {
   if (opaqueWorld && (aurora_ambient_occlusion_enabled() || aurora_global_illumination_enabled() ||
                       aurora_ray_traced_gi_enabled())) {
     auto& candidate = current_render_passes()[g_recorder.currentRenderPass];
-    const auto proj = gx::effective_projection(false);
+    const auto proj = gx::effective_projection(gx::OrthoAdjust::FullScreen);
     const auto& vp = gx::g_gxState.renderViewport;
     const auto& size = current_render_passes()[g_recorder.currentRenderPass].colorAttachments[SceneColorAttachmentIndex].size;
     const float depthMin = std::clamp(1.f - vp.zfar, 0.f, 1.f);
