@@ -3,6 +3,7 @@
 #include "../internal.hpp"
 #include "../webgpu/gpu.hpp"
 #include "../webgpu/gpu_prof.hpp"
+#include "resource_cache.hpp"
 #include "texture.hpp"
 
 #include <vector>
@@ -236,7 +237,7 @@ void run(const wgpu::CommandEncoder& cmd, const ConvRequest& req) {
       .entryCount = bindGroupEntries.size(),
       .entries = bindGroupEntries.data(),
   };
-  const auto bindGroup = g_device.CreateBindGroup(&bindGroupDescriptor);
+  const auto bindGroup = get_bind_group(bindGroupDescriptor);
 
   const std::array colorAttachments{
       wgpu::RenderPassColorAttachment{

@@ -17,8 +17,20 @@ struct SurfaceAcquisition {
 // completion on the render worker. There is at most one outstanding acquisition.
 void request_native_surface();
 bool native_surface_ready();
+// True while an idle (uncapped) re-render is allowed to start: the window can present, the
+// acquirer is not paused, the uncapped rate cap has elapsed, and the per-guest-frame idle budget
+// is not spent. It also starts the next acquisition, so scene encoding overlaps the display-buffer
+// wait instead of following it.
+bool idle_render_active() noexcept;
+// Resets the per-guest-frame idle budget. Called by the render worker when it installs the next
+// frame's retained scene.
+void reset_idle_render_count() noexcept;
+// Counts one attempted idle re-render against the current guest frame's budget.
+void note_idle_render() noexcept;
 bool wait_native_surface();
-std::optional<SurfaceAcquisition> take_native_surface(bool wait);
+// timeoutMicros bounds the wait in microseconds (UINT32_MAX waits indefinitely). Only the wait
+// is bounded; a timed-out call returns an empty value and leaves the acquisition pending.
+std::optional<SurfaceAcquisition> take_native_surface(bool wait, uint32_t timeoutMicros = UINT32_MAX);
 void finish_native_surface(bool requestNext);
 void shutdown_native_surface();
 class SurfaceAcquirePause {

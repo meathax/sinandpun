@@ -911,11 +911,27 @@ void end_frame(EndFrameCallback callback) {
           gx::g_velocityWeight = weight < 0.f ? 1.f : weight;
           gx::g_nativeSceneWeight=weight;
           auto& retained=g_framePackets[frameSlot];
+          const bool cancellable = capture.empty();
+          const auto cancelled = [&] {
+            // Idle re-renders are optional: the moment any guest work is queued, drop this one
+            // instead of making the game wait for it.
+            if (cancellable && render_worker::work_pending()) {
+              webgpu::gpu_prof::frame_abort();
+              gx::g_nativeSceneWeight = -1.f;
+              return true;
+            }
+            return false;
+          };
+          if (cancelled()) return;
           detail::restore_scene_textures(cmd,retained,false);
-          for(const auto& op:retained.ops) detail::encode_replay_op(cmd,retained,op);
+          for(const auto& op:retained.ops) {
+            if (cancelled()) return;
+            detail::encode_replay_op(cmd,retained,op);
+          }
           if (!capture.empty()) webgpu::upscale::request_capture(capture);
           InterpolationReplay replay; replay.nativeUncapped=true; replay.scenePresentOnly=true;
           callback(cmd,{},replay);
+          if (cancellable) presentation::note_idle_render();
           gx::g_nativeSceneWeight=-1.f;
         };
         // Explicit diagnostic: freeze one retained scene and capture identical
@@ -932,6 +948,7 @@ void end_frame(EndFrameCallback callback) {
           sample(.5f, std::string(audit)+"-mid-b.png");
         } else sample(gx::scene_weight(presentation::now_nanos(), anchor, 16666667));
       };
+      presentation::reset_idle_render_count();
       render_worker::set_idle_render(std::move(renderScene), releasePacket);
     } else {
       releasePacket();

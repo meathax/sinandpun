@@ -23,6 +23,7 @@
 #include "../gfx/presentation.hpp"
 #include "../gfx/recording.hpp"
 #include "../gfx/render_worker.hpp"
+#include "../gfx/resource_cache.hpp"
 #include "../internal.hpp"
 #include "../window.hpp"
 #include "dlss.hpp"
@@ -1075,7 +1076,7 @@ wgpu::BindGroup create_copy_bind_group(const TextureWithSampler& source) {
       .entryCount = bindGroupEntries.size(),
       .entries = bindGroupEntries.data(),
   };
-  return g_device.CreateBindGroup(&bindGroupDescriptor);
+  return gfx::get_bind_group(bindGroupDescriptor);
 }
 
 bool gi_irradiance_ready(bool rayTraced) noexcept {
@@ -1156,7 +1157,7 @@ const TextureWithSampler& resample_present_source(const wgpu::CommandEncoder& en
       .entryCount = bindGroupEntries.size(),
       .entries = bindGroupEntries.data(),
   };
-  const auto bindGroup = g_device.CreateBindGroup(&bindGroupDescriptor);
+  const auto bindGroup = gfx::get_bind_group(bindGroupDescriptor);
 
   const std::array attachments{
       wgpu::RenderPassColorAttachment{

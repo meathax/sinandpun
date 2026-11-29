@@ -1,6 +1,7 @@
 #include "tex_copy_conv.hpp"
 
 #include "resources.hpp"
+#include "resource_cache.hpp"
 
 #include "../internal.hpp"
 #include "../gx/gx.hpp"
@@ -733,7 +734,7 @@ static void execute(const wgpu::CommandEncoder& cmd, const ConvRequest& req, con
         .entryCount = bindGroupEntries.size(),
         .entries = bindGroupEntries.data(),
     };
-    bindGroup = g_device.CreateBindGroup(&bindGroupDescriptor);
+    bindGroup = get_bind_group(bindGroupDescriptor);
   } else {
     const auto& sampler = req.sampleFilter == SampleFilter::Linear ? g_linearSampler : g_nearestSampler;
     const std::array bindGroupEntries{
@@ -757,7 +758,7 @@ static void execute(const wgpu::CommandEncoder& cmd, const ConvRequest& req, con
         .entryCount = bindGroupEntries.size(),
         .entries = bindGroupEntries.data(),
     };
-    bindGroup = g_device.CreateBindGroup(&bindGroupDescriptor);
+    bindGroup = get_bind_group(bindGroupDescriptor);
   }
 
   const std::array colorAttachments{
@@ -824,7 +825,7 @@ void snapshot_depth(const wgpu::CommandEncoder& cmd, const wgpu::TextureView& sr
       .entryCount = bindGroupEntries.size(),
       .entries = bindGroupEntries.data(),
   };
-  const auto bindGroup = g_device.CreateBindGroup(&bindGroupDescriptor);
+  const auto bindGroup = get_bind_group(bindGroupDescriptor);
 
   const std::array colorAttachments{
       wgpu::RenderPassColorAttachment{

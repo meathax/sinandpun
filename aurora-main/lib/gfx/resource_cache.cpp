@@ -104,6 +104,24 @@ wgpu::BindGroup find_bind_group(BindGroupRef id) {
   return it->second.bindGroup;
 }
 
+wgpu::BindGroup get_bind_group(const WGPUBindGroupDescriptor& descriptor) {
+  const auto id = xxh3_hash(descriptor);
+  std::lock_guard lock{g_bindGroupCacheMutex};
+  auto it = g_cachedBindGroups.find(id);
+  if (it == g_cachedBindGroups.end()) {
+    it = g_cachedBindGroups
+             .emplace(id, CachedBindGroup{
+                              .bindGroup = wgpu::BindGroup::Acquire(
+                                  wgpuDeviceCreateBindGroup(webgpu::g_device.Get(), &descriptor)),
+                              .lastUsedFrame = current_frame(),
+                          })
+             .first;
+  } else {
+    it->second.lastUsedFrame = current_frame();
+  }
+  return it->second.bindGroup;
+}
+
 wgpu::Sampler sampler_ref(const wgpu::SamplerDescriptor& descriptor) {
   const auto id = xxh3_hash(descriptor);
   std::lock_guard lock{g_samplerCacheMutex};

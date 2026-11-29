@@ -38,11 +38,21 @@ struct SurfaceAcquirer {
   uint64_t lastNativeAcquire = 0;
   unsigned paused = 0;
   bool requested = false, acquiring = false, ready = false, inUse = false, stopping = false;
+  // The last take found no acquired image. Until one arrives, idle encoding waits for readiness
+  // instead of recording a frame that could not be shown.
+  bool missed = false;
   ~SurfaceAcquirer() {
     { std::lock_guard lock{mutex}; stopping=true; cv.notify_all(); }
     if(worker.joinable()) worker.join();
   }
 } surfaceAcquirer;
+
+// Optional re-renders allowed per guest frame (2 = the shipped 2x presentation rate). A slower
+// guest frame must not turn into more optional GPU work.
+constexpr uint32_t kMaxIdleRendersPerGuestFrame = 2;
+constexpr uint32_t kMinIdleRendersPerGuestFrame = 1;
+std::atomic_uint32_t g_idleRendersThisFrame{0};
+std::atomic_bool g_producerPaced = true;
 
 void acquire_surface_main() {
   auto& state=surfaceAcquirer;
@@ -91,14 +101,65 @@ bool native_surface_ready() {
   return mode != AURORA_FRAME_RATE_UNCAPPED || !cap ||
       now_nanos() - state.lastNativeAcquire >= 1000000000ull / cap;
 }
-std::optional<SurfaceAcquisition> take_native_surface(bool wait) {
+bool idle_render_active() noexcept {
+  auto& state=surfaceAcquirer;
+  std::lock_guard lock{state.mutex};
+  request_surface_locked(state);
+  if (state.paused || state.stopping || !window::is_presentable()) return false;
+  // A missed take means the display queue is behind: wait for the acquisition to finish before
+  // recording another idle frame, so the worker never spins on frames it cannot present.
+  if (state.missed && !state.ready) return false;
+  // Bound optional re-renders per guest frame. Without a bound, a scene that has slipped to 30 Hz
+  // gets twice the idle window and the worker submits twice as many extra scene renders, which
+  // loads the GPU further and locks the game into the slower rate. A paced producer keeps the
+  // shipped 2x presentation; a producer that just missed its retrace gets one re-render, which is
+  // about half the GPU work and lets the game recover to 60 before extra frames resume.
+  const uint32_t allowance = g_producerPaced.load(std::memory_order_acquire)
+                                 ? kMaxIdleRendersPerGuestFrame
+                                 : kMinIdleRendersPerGuestFrame;
+  if (g_idleRendersThisFrame.load(std::memory_order_acquire) >= allowance) return false;
+  AuroraFrameRateMode mode;
+  uint32_t fixedFps, cap;
+  gx::get_frame_rate(mode, fixedFps, cap);
+  return mode != AURORA_FRAME_RATE_UNCAPPED || !cap || state.lastNativeAcquire == 0 ||
+      now_nanos() - state.lastNativeAcquire >= 1000000000ull / cap;
+}
+void reset_idle_render_count() noexcept {
+  g_idleRendersThisFrame.store(0, std::memory_order_release);
+}
+void note_idle_render() noexcept {
+  g_idleRendersThisFrame.fetch_add(1, std::memory_order_acq_rel);
+}
+std::optional<SurfaceAcquisition> take_native_surface(bool wait, uint32_t timeoutMicros) {
   auto& state=surfaceAcquirer;
   std::unique_lock lock{state.mutex};
-  if(wait && (state.requested || state.acquiring))
-    state.cv.wait(lock,[&]{return state.ready || state.paused || state.stopping;});
-  if(!state.ready || state.paused) return {};
+  const auto ready = [&]{ return state.ready || state.paused || state.stopping; };
+  if(wait && (state.requested || state.acquiring)) {
+    if (timeoutMicros == UINT32_MAX) {
+      state.cv.wait(lock, ready);
+    } else {
+      const auto deadline = std::chrono::steady_clock::now() + std::chrono::microseconds{timeoutMicros};
+      while (!ready()) {
+        // Never hold up queued game work for an extra (idle) frame's display buffer.
+        if (render_worker::work_pending()) {
+          state.missed = true;
+          return {};
+        }
+        const auto now = std::chrono::steady_clock::now();
+        if (now >= deadline) {
+          break;
+        }
+        state.cv.wait_for(lock, std::min<std::chrono::nanoseconds>(deadline - now, std::chrono::microseconds{250}));
+      }
+    }
+  }
+  if(!state.ready || state.paused) {
+    state.missed = true;
+    return {};
+  }
   state.ready=false; state.inUse=true;
-  if (!wait) state.lastNativeAcquire = now_nanos();
+  state.missed=false;
+  state.lastNativeAcquire = now_nanos();
   return std::exchange(state.result,{});
 }
 bool wait_native_surface() {
@@ -154,7 +215,6 @@ uint64_t g_totalPresentCount = 0;
 std::atomic_uint64_t g_scheduleBaseNanos = 0;
 std::atomic_uint64_t g_scheduleIntervalNanos = 0;
 std::atomic_uint64_t g_nativeIntervalNanos = 0;
-std::atomic_bool g_producerPaced = true;
 
 // Display present budget in refresh periods. The cap and the admit threshold absorb frame jitter.
 constexpr double MaxDisplayCredit = 2.0;

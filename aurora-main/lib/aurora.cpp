@@ -746,7 +746,7 @@ void end_frame_gx(imgui::DrawData imguiDrawData, uint64_t reflexFrame) noexcept 
       if (nativePresenter) {
         currentView = currentTexture.CreateView();
       } else if (show) {
-        auto acquired=gfx::presentation::take_native_surface(!replay.nativeUncapped);
+        auto acquired=gfx::presentation::take_native_surface(true, replay.nativeUncapped ? 4000u : UINT32_MAX);
         if (acquired) {
           acquiredAsync=true;
           presentSurface=std::move(acquired->surface);
@@ -902,7 +902,7 @@ void end_frame_gx(imgui::DrawData imguiDrawData, uint64_t reflexFrame) noexcept 
       }
 
       webgpu::dlss::capture_fg(encoder, currentTexture, window::frame_generation_window());
-      if (finalPresent) {
+      if (finalPresent || replay.scenePresentOnly) {
         webgpu::gpu_prof::frame_end(encoder);
       }
       const wgpu::CommandBufferDescriptor cmdBufDescriptor{.label = "Redraw command buffer"};
@@ -922,7 +922,7 @@ void end_frame_gx(imgui::DrawData imguiDrawData, uint64_t reflexFrame) noexcept 
       }
       webgpu::dlss::after_submit();
       webgpu::dlss::present_fg(blockingPresent);
-      if (finalPresent) {
+      if (finalPresent || replay.scenePresentOnly) {
         webgpu::gpu_prof::after_submit();
       }
       if (nativePresenter) {

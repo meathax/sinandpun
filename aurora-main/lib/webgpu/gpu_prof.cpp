@@ -456,6 +456,15 @@ void frame_end(const wgpu::CommandEncoder& encoder) {
   g_framePending = true;
 }
 
+void frame_abort() {
+  if (!g_enabled || !g_frameActive) {
+    return;
+  }
+  g_frameActive = false;
+  g_framePending = false;
+  record_slot().state = SlotState::Free;
+}
+
 void after_submit() {
   if (!g_enabled) {
     return;
