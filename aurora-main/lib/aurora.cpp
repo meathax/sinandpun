@@ -25,6 +25,7 @@
 #include "webgpu/dlss.hpp"
 #include "webgpu/reflex.hpp"
 #include "webgpu/metalfx.hpp"
+#include "webgpu/post_fx.hpp"
 #include "webgpu/upscale.hpp"
 #include <webgpu/webgpu_cpp.h>
 #endif
@@ -43,6 +44,7 @@
 #include <magic_enum.hpp>
 
 #include <array>
+#include <cmath>
 #include <cstdio>
 #include <mutex>
 #include <optional>
@@ -53,6 +55,9 @@
 static std::atomic<bool> s_enhancedBloom{false};
 extern "C" bool aurora_enhanced_bloom_enabled() { return s_enhancedBloom.load(std::memory_order_relaxed); }
 extern "C" void aurora_set_enhanced_bloom(bool enabled) { s_enhancedBloom.store(enabled); }
+extern "C" void aurora_set_post_fx(uint32_t mode, float intensity) {
+  aurora::webgpu::post_fx::set_settings({mode, intensity});
+}
 
 namespace aurora {
 AuroraConfig g_config;
@@ -862,6 +867,22 @@ void end_frame_gx(imgui::DrawData imguiDrawData, uint64_t reflexFrame) noexcept 
             presentBindGroup = webgpu::create_copy_bind_group(*gameImage);
           }
           if (gameImage != nullptr) {
+            static const char* const postFxCapture = std::getenv("SIN_POSTFX_CAPTURE");
+            static const auto postFxCaptureStart = gfx::presentation::now_nanos();
+            static bool postFxCaptured = false;
+            if (postFxCapture != nullptr && *postFxCapture != '\0' && !postFxCaptured &&
+                gfx::presentation::now_nanos() - postFxCaptureStart >= 30'000'000'000ull) {
+              webgpu::upscale::request_capture(postFxCapture);
+              postFxCaptured = true;
+            }
+            const auto fx = webgpu::post_fx::settings();
+            if (fx.mode != 0) {
+              const auto fxWidth = static_cast<uint32_t>(std::lround(std::max(viewport.width, 1.f)));
+              const auto fxHeight = static_cast<uint32_t>(std::lround(std::max(viewport.height, 1.f)));
+              const float fxTime = static_cast<float>(gfx::presentation::now_nanos() / 1000000000.0);
+              gameImage = &webgpu::post_fx::dispatch(encoder, *gameImage, fxWidth, fxHeight, fxTime);
+              presentBindGroup = webgpu::create_copy_bind_group(*gameImage);
+            }
             webgpu::upscale::capture_encode(encoder, *gameImage);
           }
         }

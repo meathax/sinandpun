@@ -174,6 +174,8 @@ bool aurora_retain_culled_gi_enabled(void);
 typedef bool (*AuroraRtCameraProvider)(float* worldToView, uint32_t* scene);
 void aurora_set_rt_camera_provider(AuroraRtCameraProvider provider);
 bool aurora_strong_bounce_enabled(void);
+// Final-image style pass: mode 0 off, 1 CRT, 2 cinematic, 3 both; intensity 0..1.
+void aurora_set_post_fx(uint32_t mode, float intensity);
 void aurora_set_enhanced_bloom(bool enabled);
 void aurora_set_disable_copy_filter(bool disabled);
 bool aurora_get_disable_copy_filter();

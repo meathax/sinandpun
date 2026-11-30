@@ -285,6 +285,7 @@ struct Light {
 };
 static_assert(sizeof(Light) == 80);
 float water_phase() noexcept;
+AuroraAtmosphere atmosphere_type() noexcept;
 struct Fog {
   Vec4<float> color;
   float a = 0.f;

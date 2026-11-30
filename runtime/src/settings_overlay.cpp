@@ -318,6 +318,8 @@ bool g_stageAtmosphere = RuntimeConfigFile::StageAtmosphere();
 bool g_pixelLighting = RuntimeConfigFile::PixelLighting();
 std::atomic<bool> g_sceneGlow{RuntimeConfigFile::SceneGlow()};
 bool g_enhancedBloom = RuntimeConfigFile::EnhancedBloom();
+int g_postFxMode = static_cast<int>(RuntimeConfigFile::PostFxMode());
+float g_postFxIntensity = RuntimeConfigFile::PostFxIntensity();
 bool g_hdHud = RuntimeConfigFile::HdHud();
 bool g_hdWorld = RuntimeConfigFile::HdWorld();
 // Built-in HD HUD pack (hd_hud/ next to the exe), registered below user texture packs.
@@ -383,6 +385,7 @@ void ApplyUpscaler() {
     ApplyHdHud(g_hdHud);
     ApplyHdWorld(g_hdWorld);
     aurora_set_enhanced_bloom(g_sceneGlow.load(std::memory_order_relaxed) && g_enhancementsEnabled && g_enhancedBloom);
+    aurora_set_post_fx(static_cast<uint32_t>(g_postFxMode), g_postFxIntensity / 100.0f);
     const bool fsr = g_enhancementsEnabled && (g_upscaler == kUpscalerFsr1 || g_upscaler == kUpscalerTemporal);
     const bool dlss = g_enhancementsEnabled && g_upscaler == kUpscalerDlss;
     float factor = fsr ? RuntimeConfigFile::kFsrQualities[static_cast<size_t>(g_fsrQuality)].factor : 1.0f;
@@ -494,6 +497,8 @@ struct GraphicsState {
     bool pixelLighting = g_pixelLighting;
     bool sceneGlow = g_sceneGlow.load(std::memory_order_relaxed);
     bool enhancedBloom = g_enhancedBloom;
+    int postFxMode = g_postFxMode;
+    float postFxIntensity = g_postFxIntensity;
     bool hdHud = g_hdHud;
     bool hdWorld = g_hdWorld;
     bool generateMips = RuntimeConfigFile::GenerateMips();
@@ -541,6 +546,8 @@ GraphicsState CurrentGraphicsState() {
         .pixelLighting = g_pixelLighting,
         .sceneGlow = g_sceneGlow.load(std::memory_order_relaxed),
         .enhancedBloom = g_enhancedBloom,
+        .postFxMode = g_postFxMode,
+        .postFxIntensity = g_postFxIntensity,
         .hdHud = g_hdHud,
         .hdWorld = g_hdWorld,
         .generateMips = RuntimeConfigFile::GenerateMips(),
@@ -635,6 +642,8 @@ void ApplyGraphicsLive(GraphicsState next) {
     g_pixelLighting = next.pixelLighting;
     g_sceneGlow.store(next.sceneGlow, std::memory_order_relaxed);
     g_enhancedBloom = next.enhancedBloom;
+    g_postFxMode = next.postFxMode;
+    g_postFxIntensity = next.postFxIntensity;
     g_hdHud = next.hdHud;
     g_hdWorld = next.hdWorld;
     g_upscaler = next.upscaler;
@@ -720,6 +729,15 @@ void PersistGraphics(const GraphicsState& state) {
     userConfig.enhancedBloom = state.enhancedBloom;
     RuntimeConfigFile::WriteSetting("video", "enhancements_enabled", state.enhancementsEnabled ? "true" : "false");
     RuntimeConfigFile::WriteSetting("video", "enhanced_bloom", state.enhancedBloom ? "true" : "false");
+    userConfig.postFxMode = static_cast<uint32_t>(state.postFxMode);
+    userConfig.postFxIntensity = state.postFxIntensity;
+    {
+        static constexpr const char* kPostFxNames[] = {"off", "crt", "cinematic", "both"};
+        const int mode = std::clamp(state.postFxMode, 0, 3);
+        RuntimeConfigFile::WriteSetting("video", "post_fx", kPostFxNames[mode]);
+        RuntimeConfigFile::WriteSetting("video", "post_fx_intensity",
+                                        std::to_string(static_cast<uint32_t>(std::lround(state.postFxIntensity))));
+    }
     userConfig.hdHud = state.hdHud;
     RuntimeConfigFile::WriteSetting("video", "hd_hud", state.hdHud ? "true" : "false");
     userConfig.hdWorld = state.hdWorld;
@@ -770,6 +788,8 @@ bool GraphicsDraftDirty() {
              g_graphicsDraft.pixelLighting == g_pixelLighting &&
              g_graphicsDraft.sceneGlow == g_sceneGlow.load(std::memory_order_relaxed) &&
              g_graphicsDraft.enhancedBloom == g_enhancedBloom &&
+             g_graphicsDraft.postFxMode == g_postFxMode &&
+             std::fabs(g_graphicsDraft.postFxIntensity - g_postFxIntensity) < 1e-4f &&
              g_graphicsDraft.hdHud == g_hdHud &&
              g_graphicsDraft.hdWorld == g_hdWorld &&
              g_graphicsDraft.generateMips == RuntimeConfigFile::GenerateMips() &&
@@ -1086,6 +1106,8 @@ void ResetEnhancementsPage() {
     g_stageAtmosphere = false;
     g_pixelLighting = false;
     g_enhancedBloom = false;
+    g_postFxMode = 0;
+    g_postFxIntensity = 65.0f;
     ResetUpscaler();
     SystemSettings::Values sys = SystemSettings::Get();
     sys.msaa = 1;
@@ -1123,6 +1145,10 @@ void ResetEnhancementsPage() {
     userConfig.enhancedBloom = false;
     RuntimeConfigFile::WriteSetting("video", "enhancements_enabled", "true");
     RuntimeConfigFile::WriteSetting("video", "enhanced_bloom", "false");
+    userConfig.postFxMode = 0;
+    userConfig.postFxIntensity = 65.0f;
+    RuntimeConfigFile::WriteSetting("video", "post_fx", "off");
+    RuntimeConfigFile::WriteSetting("video", "post_fx_intensity", "65");
     userConfig.generateMips = false;
     RuntimeConfigFile::WriteSetting("video", "generate_mips", "false");
     userConfig.textureReplacements = false;
@@ -1573,6 +1599,16 @@ void BuildEnhancementsPage(ListView& v) {
     v.Toggle("Enhanced bloom", &g_graphicsDraft.enhancedBloom, false,
              "Adds a soft halo to bright scene details when Scene glow and blur is enabled in Graphics.",
              g_graphicsDraft.sceneGlow && g_graphicsDraft.enhancementsEnabled ? 0u : game_ui::kRowDisabled);
+    static constexpr const char* kPostFxLabels[] = {"Off", "CRT Royale", "Cinematic", "CRT + Cinematic"};
+    int postFxIndex = std::clamp(g_graphicsDraft.postFxMode, 0, 3);
+    if (v.Choice("Screen style", &postFxIndex, kPostFxLabels, 4, 0,
+                 "Final-image style pass. CRT Royale adds beam scanlines, an aperture-grille mask and phosphor halation (no curvature or vignette). Cinematic adds god rays, atmosphere particles, anamorphic bloom and film grain.",
+                 0, "Off") & kChanged) {
+        g_graphicsDraft.postFxMode = postFxIndex;
+    }
+    if (v.Slider("Screen style strength", &g_graphicsDraft.postFxIntensity, 0.0f, 100.0f, 5.0f, "%.0f%%", 65.0f,
+                 "Strength of the screen style pass.", 0, "65%") & kChanged) {
+    }
     v.Toggle("Custom textures", &g_graphicsDraft.textureReplacements, false,
              "Loads replacement textures from texture_replacements/ next to Config.toml.", game_ui::kRowNextLaunch);
     v.Toggle("Generate missing texture mipmaps", &g_graphicsDraft.generateMips, false,

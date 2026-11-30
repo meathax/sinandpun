@@ -28,6 +28,7 @@
 #include "../window.hpp"
 #include "dlss.hpp"
 #include "gpu_prof.hpp"
+#include "post_fx.hpp"
 
 #ifdef WEBGPU_DAWN
 #include "../dawn/TracyPlatform.hpp"
@@ -1622,6 +1623,7 @@ bool initialize(AuroraBackend auroraBackend, bool allowCpu) {
   };
   create_copy_pipeline();
   create_resample_pipeline();
+  post_fx::initialize();
   gpu_prof::initialize();
   resize_swapchain(size.fb_width, size.fb_height, size.native_fb_width, size.native_fb_height, true);
   g_initialized = true;
@@ -1631,6 +1633,7 @@ bool initialize(AuroraBackend auroraBackend, bool allowCpu) {
 void shutdown() {
   g_initialized = false;
   g_resampleUniformEpoch.fetch_add(1, std::memory_order_acq_rel);
+  post_fx::shutdown();
   gfx::gpu_synchronize();
   dlss::shutdown();
   gpu_prof::shutdown();

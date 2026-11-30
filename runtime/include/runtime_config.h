@@ -74,6 +74,9 @@ struct RuntimeUserConfig {
     std::optional<bool> sceneGlow;
     std::optional<bool> enhancedBloom;
     std::optional<bool> sharpeningEnabled;
+    // video.post_fx: off | crt | cinematic | both; video.post_fx_intensity: 0-100.
+    std::optional<uint32_t> postFxMode;
+    std::optional<float> postFxIntensity;
     std::optional<bool> ambientOcclusion;
     std::optional<bool> globalIllumination;
     std::optional<bool> rayTracedGi;
@@ -641,6 +644,11 @@ inline void EnsureConfigFile() {
               "display_mode = \"windowed\"\n"
               "graphics_api = \"auto\"\n"
               "skip_unready_pipelines = true\n"
+              "# Final-image style pass: off, crt (CRT-Royale scanlines/mask/halation), cinematic\n"
+              "# (god rays, atmosphere particles, anamorphic bloom, grain, colour grade) or both.\n"
+              "# post_fx_intensity is 0-100. The pass draws no geometry distortion or vignette.\n"
+              "post_fx = \"off\"\n"
+              "post_fx_intensity = 65\n"
               "vsync = false\n"
               "# Runs GX command processing on its own thread. Read once, at startup.\n"
               "gx_worker = true\n"
@@ -914,6 +922,16 @@ inline RuntimeUserConfig ParseConfigDocument(const toml::value& document) {
     config.hdWorld = FindConfigValue<bool>(document, "video", "hd_world");
     config.sceneGlow = FindConfigValue<bool>(document, "video", "scene_glow");
     config.enhancedBloom = FindConfigValue<bool>(document, "video", "enhanced_bloom");
+    if (auto value = FindConfigValue<std::string>(document, "video", "post_fx")) {
+        const auto& text = *value;
+        if (text == "crt") config.postFxMode = 1;
+        else if (text == "cinematic") config.postFxMode = 2;
+        else if (text == "both") config.postFxMode = 3;
+        else config.postFxMode = 0;
+    }
+    if (auto value = FindConfigFloat(document, "video", "post_fx_intensity")) {
+        config.postFxIntensity = std::clamp(*value, 0.f, 100.f);
+    }
     config.generateMips = FindConfigValue<bool>(document, "video", "generate_mips");
     config.textureReplacements = FindConfigValue<bool>(document, "video", "texture_replacements");
     config.textureDumps = FindConfigValue<bool>(document, "video", "texture_dumps");
@@ -1711,6 +1729,8 @@ inline bool HdHud() { return Get().hdHud.value_or(true); }
 inline bool HdWorld() { return Get().hdWorld.value_or(true); }
 inline bool SceneGlow() { return Get().sceneGlow.value_or(true); }
 inline bool EnhancedBloom() { return Get().enhancedBloom.value_or(false); }
+inline uint32_t PostFxMode() { return Get().postFxMode.value_or(0); }
+inline float PostFxIntensity() { return Get().postFxIntensity.value_or(65.f); }
 inline bool GenerateMips() { return Get().generateMips.value_or(false); }
 
 inline bool TextureReplacements(bool fallback = false) {

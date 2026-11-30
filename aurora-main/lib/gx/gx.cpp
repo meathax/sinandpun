@@ -53,6 +53,9 @@ extern "C" void aurora_set_water_frame(uint32_t frame) { s_waterFrame.store(fram
 static std::atomic<bool> s_stageAtmosphere{false};
 static std::atomic<AuroraAtmosphere> s_atmosphereType{AURORA_ATMOSPHERE_ORIGINAL};
 extern "C" void aurora_set_atmosphere_type(AuroraAtmosphere type) { s_atmosphereType.store(type, std::memory_order_relaxed); }
+namespace aurora::gx {
+AuroraAtmosphere atmosphere_type() noexcept { return s_atmosphereType.load(std::memory_order_relaxed); }
+}
 extern "C" void aurora_set_stage_atmosphere(bool enabled) { s_stageAtmosphere.store(enabled, std::memory_order_relaxed); }
 static std::atomic<bool> s_pixelLighting{false};
 extern "C" void aurora_set_pixel_lighting(bool enabled) { s_pixelLighting.store(enabled); }
