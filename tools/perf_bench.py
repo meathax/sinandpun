@@ -101,6 +101,8 @@ def main():
     ap.add_argument("--no-stage", action="store_true", help="boot to title only (no autostage)")
     ap.add_argument("--cold", action="store_true", help="do not seed the shader/pipeline caches")
     ap.add_argument("--video", nargs="*", default=[], help="extra [video] overrides key=value (TOML literal)")
+    ap.add_argument("--headless", action="store_true", help="run with --headless: offscreen present, no window/foreground")
+    ap.add_argument("--keep-cache", action="store_true", help="keep the run's pipeline/shader cache (for seed warming)")
     a = ap.parse_args()
     for kv in a.video:
         k, v = kv.split("=", 1)
@@ -132,7 +134,10 @@ def main():
     lines = []
     try:
         t0 = time.perf_counter()
-        p = subprocess.Popen([str(exe), "--game=" + str(ROOT / "orig" / "R2VE01"), "--data=" + str(data)], cwd=str(ROOT / "build" / "native"), env=env,
+        argv = [str(exe), "--game=" + str(ROOT / "orig" / "R2VE01"), "--data=" + str(data)]
+        if a.headless:
+            argv.append("--headless")
+        p = subprocess.Popen(argv, cwd=str(ROOT / "build" / "native"), env=env,
                              stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
 
         def reader():
@@ -143,7 +148,7 @@ def main():
         next_fg, fg_ok = 2.0, []
         while time.perf_counter() - t0 < a.seconds and p.poll() is None:
             time.sleep(0.5)
-            if time.perf_counter() - t0 >= next_fg:
+            if not a.headless and time.perf_counter() - t0 >= next_fg:
                 fg_ok.append(force_foreground(p.pid))
                 next_fg += 5.0
         subprocess.run(["taskkill", "/pid", str(p.pid)], capture_output=True)
@@ -156,7 +161,8 @@ def main():
     finally:
         shutil.rmtree(LOCK, ignore_errors=True)
 
-    shutil.rmtree(data / "Cache", ignore_errors=True)
+    if not a.keep_cache:
+        shutil.rmtree(data / "Cache", ignore_errors=True)
     (out_dir / f"{a.name}.log").write_text("\n".join(f"{t:8.3f} {s}" for t, s in lines), encoding="utf-8")
     summ = summarize(lines)
     summ["name"], summ["stage"], summ["exe"] = a.name, a.stage, str(exe)

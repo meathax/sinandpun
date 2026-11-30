@@ -21,6 +21,7 @@ using Clock = std::chrono::steady_clock;
 struct State {
     std::array<std::atomic<int64_t>, kPhaseCount> phaseNs{};  // since the previous guest frame
     std::atomic<uint32_t> dvdReads{0};
+    std::atomic<uint32_t> viWaitCalls{0};
     std::atomic<uint64_t> dvdBytes{0};
     std::atomic<int64_t> dvdMaxNs{0};
     Clock::time_point last{};
@@ -100,6 +101,13 @@ void AddPhase(Phase phase, Clock::duration d) noexcept {
                                  std::memory_order_relaxed);
 }
 
+void NoteViWait() noexcept {
+    if (!Enabled()) {
+        return;
+    }
+    S().viWaitCalls.fetch_add(1, std::memory_order_relaxed);
+}
+
 void NoteDvdRead(Clock::duration d, uint32_t bytes) noexcept {
     if (!Enabled()) {
         return;
@@ -146,6 +154,7 @@ void OnGuestFrame() noexcept {
         ph[i] = static_cast<double>(s.phaseNs[i].exchange(0, std::memory_order_relaxed)) / 1e6;
     }
     const uint32_t reads = s.dvdReads.exchange(0, std::memory_order_relaxed);
+    const uint32_t viWaits = s.viWaitCalls.exchange(0, std::memory_order_relaxed);
     const uint64_t bytes = s.dvdBytes.exchange(0, std::memory_order_relaxed);
     const double dvdMax = static_cast<double>(s.dvdMaxNs.exchange(0, std::memory_order_relaxed)) / 1e6;
     if (s.linkPending && now - s.linkAt >= std::chrono::seconds(10)) {
@@ -177,9 +186,9 @@ void OnGuestFrame() noexcept {
         else if (ph[kPhaseViWait] > 8.0) cause = "vi-wait(game retrace wait)";
         RT_LOGF(RT_TAG_RUNTIME,
                 "[spike] t=%.1f interval=%.1fms endframe=%.1f pace=%.1f prewarm=%.1f dvd=%.1f(%u reads %lluKB max %.1f) rso=%.1f "
-                "viwait=%.1f gxsync=%.1f other=%.1f faults+=%llu ws=%zuMB cause=%s\n",
+                "viwait=%.1f viwaits=%u gxsync=%.1f other=%.1f faults+=%llu ws=%zuMB cause=%s\n",
                 std::chrono::duration<double>(now - ProcessStart()).count(), ms, ph[kPhaseEndFrame], ph[kPhasePace], ph[kPhasePrewarm], ph[kPhaseDvd], reads,
-                static_cast<unsigned long long>(bytes >> 10), dvdMax, ph[kPhaseRso], ph[kPhaseViWait], ph[kPhaseGxSync], other,
+                static_cast<unsigned long long>(bytes >> 10), dvdMax, ph[kPhaseRso], ph[kPhaseViWait], viWaits, ph[kPhaseGxSync], other,
                 static_cast<unsigned long long>(faults - s.lastFaults), wsMb, cause);
         s.lastFaults = faults;
     }

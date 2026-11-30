@@ -68,6 +68,33 @@ using webgpu::g_device;
 using webgpu::g_queue;
 using webgpu::g_surface;
 
+// Headless benchmark presentation: draw the final present passes into an offscreen ring instead of
+// a swapchain. A hidden window is composited/throttled like a background window, which would cap
+// presents at the desktop rate and make uncapped measurements meaningless.
+std::array<wgpu::Texture, 3> g_headlessTargets;
+size_t g_headlessTargetIndex = 0;
+
+wgpu::Texture headless_present_target(uint32_t width, uint32_t height, wgpu::TextureFormat format) {
+  if (width == 0 || height == 0) {
+    return {};
+  }
+  auto& target = g_headlessTargets[g_headlessTargetIndex++ % g_headlessTargets.size()];
+  if (!target || target.GetWidth() != width || target.GetHeight() != height || target.GetFormat() != format) {
+    const wgpu::TextureDescriptor desc{
+        .label = "Headless present target",
+        .usage = wgpu::TextureUsage::RenderAttachment | wgpu::TextureUsage::TextureBinding |
+                 wgpu::TextureUsage::CopySrc,
+        .dimension = wgpu::TextureDimension::e2D,
+        .size = {width, height, 1},
+        .format = format,
+        .mipLevelCount = 1,
+        .sampleCount = 1,
+    };
+    target = g_device.CreateTexture(&desc);
+  }
+  return target;
+}
+
 // Last presented picture rectangle as fractions of the surface (left, top, width, height); mouse mapping reads it.
 std::mutex g_presentVpMutex;
 std::optional<std::array<float, 4>> g_presentVp;
@@ -716,7 +743,7 @@ void end_frame_gx(imgui::DrawData imguiDrawData, uint64_t reflexFrame) noexcept 
                      const gfx::InterpolationReplay& replay) {
     const auto presentMode = webgpu::g_graphicsConfig.surfaceConfiguration.presentMode;
     const bool blockingPresent = presentMode == wgpu::PresentMode::Fifo || presentMode == wgpu::PresentMode::FifoRelaxed;
-    if (replay.nativeUncapped) gfx::presentation::request_native_surface();
+    if (replay.nativeUncapped && !g_config.startHidden) gfx::presentation::request_native_surface();
     const auto present = [&](wgpu::CommandEncoder& encoder, bool finalPresent, bool show) {
       webgpu::dlss::fg_render_frame(reflexFrame);
       using M = reflex::Marker;
@@ -740,12 +767,19 @@ void end_frame_gx(imgui::DrawData imguiDrawData, uint64_t reflexFrame) noexcept 
       auto surfaceStatus = wgpu::SurfaceGetCurrentTextureStatus::Error;
       uint64_t surfaceWaitNanos = 0;
       const auto& surfaceConfig = webgpu::g_graphicsConfig.surfaceConfiguration;
-      if (show && window::is_presentable())
+      const bool headless = show && g_config.startHidden;
+      if (headless) {
+        currentTexture = headless_present_target(surfaceConfig.width, surfaceConfig.height, surfaceConfig.format);
+        if (currentTexture) {
+          currentView = currentTexture.CreateView();
+        }
+      } else if (show && window::is_presentable()) {
         currentTexture = webgpu::dlss::fg_target(surfaceConfig.width, surfaceConfig.height, surfaceConfig.format);
-      const bool nativePresenter = static_cast<bool>(currentTexture);
+      }
+      const bool nativePresenter = !headless && static_cast<bool>(currentTexture);
       if (nativePresenter) {
         currentView = currentTexture.CreateView();
-      } else if (show) {
+      } else if (show && !headless) {
         auto acquired=gfx::presentation::take_native_surface(true, replay.nativeUncapped ? 4000u : UINT32_MAX);
         if (acquired) {
           acquiredAsync=true;
@@ -925,7 +959,10 @@ void end_frame_gx(imgui::DrawData imguiDrawData, uint64_t reflexFrame) noexcept 
       if (finalPresent || replay.scenePresentOnly) {
         webgpu::gpu_prof::after_submit();
       }
-      if (nativePresenter) {
+      if (headless) {
+        gfx::after_present();
+        gfx::presentation::record_present(false);
+      } else if (nativePresenter) {
         gfx::after_present();
         gfx::presentation::record_present(false);
       } else if (canPresent && g_surface) {

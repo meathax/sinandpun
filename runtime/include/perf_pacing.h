@@ -23,6 +23,8 @@ enum Phase : int {
 
 bool Enabled() noexcept;
 void AddPhase(Phase phase, std::chrono::steady_clock::duration d) noexcept;
+// Counts one guest VIWaitForRetrace call in the current guest frame (diagnostics only).
+void NoteViWait() noexcept;
 void NoteDvdRead(std::chrono::steady_clock::duration d, uint32_t bytes) noexcept;
 // Call once per guest frame, after pacing. Records the interval and emits the spike line.
 void OnGuestFrame() noexcept;

@@ -59,10 +59,22 @@ Mat4x4<float> velocityProjection;
 bool safe = true;
 uint32_t rejected = 0;
 double captureMs = 0;
+double geometryMs = 0;
 const bool profileCapture = [] {
   const char* value = std::getenv("SIN_SCENE_CAPTURE_PROF");
   return value && *value == '1';
 }();
+struct CaptureTimer {
+  bool on = false;
+  std::chrono::steady_clock::time_point start{};
+  double* accumulator = nullptr;
+  explicit CaptureTimer(double* target) : on(profileCapture), start(on ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{}), accumulator(target) {}
+  ~CaptureTimer() {
+    if (on && accumulator != nullptr) {
+      *accumulator += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+    }
+  }
+};
 bool finite(float f) { return (std::bit_cast<uint32_t>(f) & 0x7f800000u) != 0x7f800000u; }
 
 uint32_t scalar_bits(const uint8_t* p, unsigned bytes, bool le) {
@@ -150,6 +162,7 @@ void reset_decoded_chunk() noexcept { g_decoded.valid = false; }
 void record_ray_trace_geometry(const ShaderConfig& config, GXPrimitive primitive, const uint8_t* vertices, uint16_t count) {
   if (primitive != GX_TRIANGLES && primitive != GX_TRIANGLESTRIP && primitive != GX_TRIANGLEFAN &&
       primitive != GX_QUADS) return;
+  const CaptureTimer timer{&geometryMs};
   auto* triangles = gfx::ray_trace_geometry();
   if (!triangles || triangles->size() >= webgpu::rtgi::LiveTriangleLimit) return;
   const auto& paint = g_gxState.colorChannelState[0].matColor;
@@ -218,6 +231,7 @@ void begin_native_scene() noexcept {
   safe = true;
   rejected = 0;
   captureMs = 0;
+  geometryMs = 0;
   for (size_t i = 0; i < previous.size(); ++i) {
     previous[i].used = false;
     history[previous[i].key].push_back(i);
@@ -696,10 +710,10 @@ bool seal_native_scene() noexcept {
   if (++frames % 60 == 0)
     std::fprintf(stderr,
                  "[native-scene] draws=%zu matched=%zu vertices=%zu shared=%zu records=%zu rejected=%u capture=%.3fms "
-                 "seal=%.3fms translucent=%zu translucent_matched=%zu shape_rejected=%zu\n",
+                 "seal=%.3fms translucent=%zu translucent_matched=%zu shape_rejected=%zu rtgi=%.3fms\n",
                  current.size(), matched, vertices, welded, packed.size(), rejected, captureMs,
                  std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count(),
-                 translucent, translucentMatched, shapeRejectedTotal);
+                 translucent, translucentMatched, shapeRejectedTotal, geometryMs);
   recycled.clear();
   for (auto it = previous.rbegin(); it != previous.rend(); ++it)
     recycled.push_back(std::move(*it));

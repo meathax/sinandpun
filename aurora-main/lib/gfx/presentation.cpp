@@ -110,6 +110,13 @@ bool native_surface_ready() {
       now_nanos() - state.lastNativeAcquire >= 1000000000ull / cap;
 }
 bool idle_render_active() noexcept {
+  const uint32_t allowance = g_producerPaced.load(std::memory_order_acquire)
+                                 ? kMaxIdleRendersPerGuestFrame
+                                 : kMinIdleRendersPerGuestFrame;
+  if (g_config.startHidden) {
+    // Headless presents into an offscreen target, so there is no display buffer to wait for.
+    return g_idleRendersThisFrame.load(std::memory_order_acquire) < allowance;
+  }
   auto& state=surfaceAcquirer;
   std::lock_guard lock{state.mutex};
   request_surface_locked(state);
@@ -122,9 +129,6 @@ bool idle_render_active() noexcept {
   // loads the GPU further and locks the game into the slower rate. A paced producer keeps the
   // shipped 2x presentation; a producer that just missed its retrace gets one re-render, which is
   // about half the GPU work and lets the game recover to 60 before extra frames resume.
-  const uint32_t allowance = g_producerPaced.load(std::memory_order_acquire)
-                                 ? kMaxIdleRendersPerGuestFrame
-                                 : kMinIdleRendersPerGuestFrame;
   if (g_idleRendersThisFrame.load(std::memory_order_acquire) >= allowance) return false;
   AuroraFrameRateMode mode;
   uint32_t fixedFps, cap;
@@ -342,7 +346,13 @@ bool display_shows_interpolation(uint64_t intervalNanos) noexcept {
 
 bool producer_paced() noexcept { return g_producerPaced.load(std::memory_order_acquire); }
 
-bool capture_allowed() noexcept { return g_sceneCaptureAllowed.load(std::memory_order_acquire); }
+bool capture_allowed() noexcept {
+  static const bool always = [] {
+    const char* value = std::getenv("SIN_SCENE_CAPTURE_ALWAYS");
+    return value != nullptr && *value != '\0' && *value != '0';
+  }();
+  return always || g_sceneCaptureAllowed.load(std::memory_order_acquire);
+}
 
 uint64_t now_nanos() noexcept {
   return static_cast<uint64_t>(
