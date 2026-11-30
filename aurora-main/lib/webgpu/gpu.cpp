@@ -453,11 +453,29 @@ fn fs_bounce(in: VertexOutput) -> @location(0) vec4<f32> {
             total += w;
         }}
         let indirect = sum/max(total,0.002);
-        // Both GI paths shade the receiver with a bounded relative gain. This
-        // keeps isolated hits from washing dark metal white in strong-bounce mode.
-        let gain = uniforms.bounce_gain * indirect / (vec3f(0.20)+indirect);
-        let response = 0.45 * gain / (vec3f(1.0)+gain);
-        return vec4f(base.rgb + base.rgb*(1.0-base.rgb)*response,base.a);
+        let occlusion = blocked/max(total,0.002);
+        // Enhanced-vanilla composite: GI redistributes the game's own lighting
+        // instead of lifting it. The receiver is scaled uniformly (hue and
+        // saturation of the authored texture stay intact, black stays black),
+        // around a typical-bounce reference so average exposure is unchanged:
+        // brightly lit bounce areas gain light, enclosed corners lose it.
+        let luma = vec3f(0.2126,0.7152,0.0722);
+        let strength = uniforms.bounce_gain;
+        let indirectLuma = dot(indirect,luma);
+        let g = strength * indirectLuma / (0.20+indirectLuma);
+        let g0 = strength * 0.06 / 0.26;
+        let fill = 0.45*g/(1.0+g) - 0.45*g0/(1.0+g0);
+        // RT alpha is near-hit coverage; screen alpha is the horizon angle.
+        let contact = select(smoothstep(0.04,0.40,occlusion),smoothstep(0.30,0.85,occlusion),rt);
+        let delta = clamp(1.6*fill - (0.08+0.025*strength)*contact, -0.24, 0.30);
+        // Bounce colour bleeds only through the added light, and only as a
+        // hue-normalised tint so it cannot desaturate or recolour the scene.
+        let tint = clamp(indirect/max(indirectLuma,1e-4), vec3f(0.65), vec3f(1.5));
+        let bleed = mix(vec3f(1.0), tint, (0.10+0.05*strength)*smoothstep(0.0,0.12,max(delta,0.0)));
+        var lit = base.rgb*(1.0+delta)*bleed;
+        // Hue-preserving shoulder instead of per-channel clipping.
+        lit /= max(1.0, max(lit.r, max(lit.g, lit.b)));
+        return vec4f(lit,base.a);
     }
     return vec4f(0);
 }
