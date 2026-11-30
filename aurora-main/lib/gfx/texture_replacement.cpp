@@ -1790,6 +1790,11 @@ StreamingStats process_streaming() noexcept {
 
   StreamingStats stats;
   std::vector<LoadCompletion> deferred;
+  // Publishing a full replacement creates a GPU texture and uploads it on this (producer) thread.
+  // A byte budget alone still allows a dozen uploads in one frame; bound the time as well so a
+  // section that starts the HD pack streaming cannot spike a single frame by several milliseconds.
+  constexpr auto kPublishTimeBudget = std::chrono::microseconds{1000};
+  const auto publishStart = std::chrono::steady_clock::now();
   for (auto& completion : s_readyPublishes) {
     bool selected = false;
     {
@@ -1802,6 +1807,11 @@ StreamingStats process_streaming() noexcept {
     }
     if (!selected || !completion.texture.has_value()) {
       finish_full_load(completion.entry.id);
+      continue;
+    }
+
+    if (stats.publishes != 0 && std::chrono::steady_clock::now() - publishStart >= kPublishTimeBudget) {
+      deferred.push_back(std::move(completion));
       continue;
     }
 

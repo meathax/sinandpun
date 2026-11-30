@@ -73,6 +73,11 @@ using namespace detail;
 namespace {
 constexpr Module Log{"aurora::gfx"};
 
+// Per-pass command reserve. Passes hold tens to a few hundred commands, so a small initial block
+// avoids allocating and freeing hundreds of kilobytes per pass every frame; a large pass grows
+// geometrically once instead. (Command carries a 144-byte inline draw payload.)
+constexpr size_t InitialPassCommands = 256;
+
 struct FrameRecorder {
   FramePacket* packet = nullptr;
   size_t frameSlot = 0;
@@ -553,7 +558,7 @@ void resume_efb_pass_loading(const RenderPass& prevPass) {
     newPass.colorAttachments[i].loadOp = wgpu::LoadOp::Undefined;
     newPass.colorAttachments[i].clear = false;
   }
-  newPass.commands.reserve(2048);
+  newPass.commands.reserve(InitialPassCommands);
   current_render_passes().emplace_back(std::move(newPass));
   ++g_recorder.currentRenderPass;
   push_command(CommandType::SetViewport, Command::Data{.setViewport = g_recorder.cachedViewport});
@@ -1136,7 +1141,7 @@ void resolve_pass_into(TextureHandle texture, ClipRect rect, bool clearColor, bo
     sceneColor.clear = true;
     sceneColor.clearValue = clearColorValue;
   }
-  newPass.commands.reserve(2048);
+  newPass.commands.reserve(InitialPassCommands);
   current_render_passes().emplace_back(std::move(newPass));
   ++g_recorder.currentRenderPass;
 

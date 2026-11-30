@@ -13,6 +13,9 @@ void end_velocity_batch();
 uint32_t record_previous_clip(const ShaderConfig&, GXPrimitive, const uint8_t*, uint16_t,
                               const Mat4x4<float>&, HashType material);
 bool native_scene_enabled() noexcept;
+// True when retained-scene capture is both enabled and not currently backed off (see
+// presentation::capture_allowed). All capture/seal sites use this.
+bool native_scene_capturing() noexcept;
 void begin_native_scene() noexcept;
 void discard_native_scene() noexcept;
 struct NativeSceneDraw {

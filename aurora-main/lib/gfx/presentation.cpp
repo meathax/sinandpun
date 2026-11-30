@@ -54,6 +54,14 @@ constexpr uint32_t kMinIdleRendersPerGuestFrame = 1;
 std::atomic_uint32_t g_idleRendersThisFrame{0};
 std::atomic_bool g_producerPaced = true;
 
+// Uncapped retained-scene capture gating (see capture_allowed()).
+constexpr uint32_t kSceneCaptureMinCooldown = 30;
+constexpr uint32_t kSceneCaptureMaxCooldown = 240;
+constexpr uint32_t kSceneCaptureStableFrames = 240;
+std::atomic_bool g_sceneCaptureAllowed{true};
+std::atomic_uint32_t g_sceneCaptureCleanFrames{0};
+std::atomic_uint32_t g_sceneCaptureCooldownFrames{kSceneCaptureMinCooldown};
+
 void acquire_surface_main() {
   auto& state=surfaceAcquirer;
   std::unique_lock lock{state.mutex};
@@ -334,6 +342,8 @@ bool display_shows_interpolation(uint64_t intervalNanos) noexcept {
 
 bool producer_paced() noexcept { return g_producerPaced.load(std::memory_order_acquire); }
 
+bool capture_allowed() noexcept { return g_sceneCaptureAllowed.load(std::memory_order_acquire); }
+
 uint64_t now_nanos() noexcept {
   return static_cast<uint64_t>(
       std::chrono::duration_cast<std::chrono::nanoseconds>(PresentClock::now().time_since_epoch()).count());
@@ -578,6 +588,27 @@ bool aurora_display_shows_interpolation() {
 
 void aurora_report_producer_paced(bool paced) {
   aurora::gfx::presentation::g_producerPaced.store(paced, std::memory_order_release);
+  // Retained-scene capture is optional work for the uncapped sub-frames. A frame that missed its
+  // retrace drops it so the next frames get a clean single render; re-enable only after a run of
+  // paced frames, and back off when a retry immediately misses again.
+  using namespace aurora::gfx::presentation;
+  if (!paced) {
+    g_sceneCaptureCleanFrames.store(0, std::memory_order_release);
+    if (g_sceneCaptureAllowed.exchange(false, std::memory_order_acq_rel)) {
+      const uint32_t next = std::min(
+          g_sceneCaptureCooldownFrames.load(std::memory_order_acquire) * 2, kSceneCaptureMaxCooldown);
+      g_sceneCaptureCooldownFrames.store(next, std::memory_order_release);
+    }
+  } else if (!g_sceneCaptureAllowed.load(std::memory_order_acquire)) {
+    if (g_sceneCaptureCleanFrames.fetch_add(1, std::memory_order_acq_rel) + 1 >=
+        g_sceneCaptureCooldownFrames.load(std::memory_order_acquire)) {
+      g_sceneCaptureAllowed.store(true, std::memory_order_release);
+      g_sceneCaptureCleanFrames.store(0, std::memory_order_release);
+    }
+  } else if (g_sceneCaptureCleanFrames.fetch_add(1, std::memory_order_acq_rel) + 1 >=
+             kSceneCaptureStableFrames) {
+    g_sceneCaptureCooldownFrames.store(kSceneCaptureMinCooldown, std::memory_order_release);
+  }
   aurora::gx::report_producer_paced(paced);
 }
 

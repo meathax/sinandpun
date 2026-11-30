@@ -4,6 +4,7 @@
 #include "../webgpu/dlss.hpp"
 #include "frame_interpolation.hpp"
 #include "../gfx/recording.hpp"
+#include "../gfx/presentation.hpp"
 #include <algorithm>
 #include <array>
 #include <bit>
@@ -204,6 +205,9 @@ bool native_scene_enabled() noexcept {
   uint32_t fixed, cap;
   get_frame_rate(mode, fixed, cap);
   return mode == AURORA_FRAME_RATE_UNCAPPED;
+}
+bool native_scene_capturing() noexcept {
+  return native_scene_enabled() && gfx::presentation::capture_allowed();
 }
 void begin_native_scene() noexcept {
   recordingVelocity = matchedVelocity = nullptr;
@@ -438,7 +442,7 @@ uint32_t record_previous_clip(const ShaderConfig& config, GXPrimitive prim, cons
 NativeSceneDraw* record_native_scene(const ShaderConfig& config, GXPrimitive prim, const uint8_t* vertices,
                                      uint16_t count, const Mat4x4<float>& projection, HashType material,
                                      bool translucent) noexcept {
-  if (!safe || !count)
+  if (!safe || !count || !native_scene_capturing())
     return {};
   if (!vertices || config.vtxStride == 0) {
     ++rejected;
@@ -476,7 +480,7 @@ NativeSceneDraw* record_native_scene(const ShaderConfig& config, GXPrimitive pri
   return result;
 }
 void append_native_scene(const ShaderConfig& config, const uint8_t* vertices, uint16_t count) noexcept {
-  if (current.empty())
+  if (current.empty() || !native_scene_capturing())
     return;
   if (!capture_scene_vertices(current.back(), config, vertices, count, current.back().projection))
     discard_native_scene();
@@ -527,7 +531,7 @@ bool seal_native_scene() noexcept {
     previous.clear();
     return false;
   }
-  if (!native_scene_enabled() || !safe || !frame_interpolation_replay_safe()) {
+  if (!native_scene_capturing() || !safe || !frame_interpolation_replay_safe()) {
     previous.clear();
     current.clear();
     return false;

@@ -22,8 +22,11 @@ bool native_surface_ready();
 // is not spent. It also starts the next acquisition, so scene encoding overlaps the display-buffer
 // wait instead of following it.
 bool idle_render_active() noexcept;
-// Resets the per-guest-frame idle budget. Called by the render worker when it installs the next
-// frame's retained scene.
+// True while the uncapped retained-scene capture is allowed. Capture feeds only the optional
+// sub-frame re-renders, so when the guest starts missing retraces it is dropped for a while
+// instead of making the next frames miss too. Re-enabled after a run of paced frames, with a
+// backoff so a persistently heavy scene does not retry (and hitch) every second.
+bool capture_allowed() noexcept;
 void reset_idle_render_count() noexcept;
 // Counts one attempted idle re-render against the current guest frame's budget.
 void note_idle_render() noexcept;

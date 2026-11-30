@@ -629,7 +629,7 @@ void encode_replay_op(wgpu::CommandEncoder& cmd, FramePacket& frame, const Frame
 
 void encode_op(wgpu::CommandEncoder& cmd, FramePacket& frame, const FrameOp& op) {
   copy_staging_to_high_water(cmd, frame, op);
-  if (gx::native_scene_enabled()) {
+  if (gx::native_scene_capturing()) {
     if (op.renderPass && op.renderPass->resolveTarget)
       capture_scene_texture_before(cmd,frame,op.renderPass->resolveTarget->texture);
     if (op.textureCopy) capture_scene_texture_before(cmd,frame,op.textureCopy->dst.texture);
