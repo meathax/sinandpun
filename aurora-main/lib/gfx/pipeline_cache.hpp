@@ -43,6 +43,10 @@ PipelineRef find_pipeline(const rmlui::PipelineConfig& config);
 
 bool get_pipeline(PipelineRef ref, CompiledPipeline& pipeline);
 
+// get_pipeline with a small thread-local front cache. Pipeline refs are immutable once compiled, so
+// a hit is always valid; the cache is dropped wholesale when the pipeline cache is re-initialized.
+bool get_pipeline_cached(PipelineRef ref, CompiledPipeline& pipeline);
+
 // While alive, get_pipeline on this thread waits for pending pipelines instead of skipping the draw.
 struct RequireReadyPipelinesScope {
   explicit RequireReadyPipelinesScope(bool enabled) noexcept;

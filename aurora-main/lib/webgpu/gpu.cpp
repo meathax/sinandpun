@@ -117,6 +117,22 @@ struct ResampleUniformBlock {
   std::array<float, 2> screenCenter{};
 };
 
+// Present resample/replay uniforms only change when the pass or camera changes, so idle re-renders
+// of the same guest frame otherwise re-upload identical blocks several times per present.
+struct ResampleUniformCacheEntry {
+  WGPUBuffer buffer = nullptr;
+  uint32_t epoch = 0;
+  ResampleUniformBlock value{};
+};
+constexpr size_t ResampleUniformCacheSize = 16;
+thread_local std::array<ResampleUniformCacheEntry, ResampleUniformCacheSize> g_resampleUniformCache{};
+std::atomic_uint32_t g_resampleUniformEpoch{1};
+
+bool same_resample_uniform(const ResampleUniformBlock& a, const ResampleUniformBlock& b) noexcept {
+  return a.samplerMode == b.samplerMode && a.frameWidth == b.frameWidth && a.frameHeight == b.frameHeight &&
+         a.bounceGain == b.bounceGain && a.projection == b.projection && a.screenCenter == b.screenCenter;
+}
+
 constexpr std::string_view resampleShaderSource = R"(
 struct Uniforms {
     sampler_mode: u32,
@@ -946,6 +962,7 @@ fn fs_premultiplied_alpha(in: VertexOutput) -> @location(0) vec4<f32> {
 }
 
 void create_resample_pipeline() {
+  g_resampleUniformEpoch.fetch_add(1, std::memory_order_acq_rel);
   wgpu::ShaderSourceWGSL sourceDescriptor{};
   sourceDescriptor.code = resampleShaderSource;
   const wgpu::ShaderModuleDescriptor moduleDescriptor{
@@ -1116,7 +1133,14 @@ const TextureWithSampler& resample_present_source(const wgpu::CommandEncoder& en
       .screenCenter = screenCenter,
   };
   AURORA_ASSERT(gfx::render_worker::is_worker_thread(), "Present resample queue write must run on the render worker");
-  g_queue.WriteBuffer(buffer, 0, &uniform, sizeof(uniform));
+  {
+    const uint32_t epoch = g_resampleUniformEpoch.load(std::memory_order_relaxed);
+    auto& last = g_resampleUniformCache[(reinterpret_cast<uintptr_t>(buffer.Get()) >> 4) & (ResampleUniformCacheSize - 1)];
+    if (last.epoch != epoch || last.buffer != buffer.Get() || !same_resample_uniform(last.value, uniform)) {
+      g_queue.WriteBuffer(buffer, 0, &uniform, sizeof(uniform));
+      last = ResampleUniformCacheEntry{buffer.Get(), epoch, uniform};
+    }
+  }
   auto nodeBuffer = g_giNodes;
   auto triangleBuffer = g_giTriangles;
   if (bounce == BouncePass::RayGather) {
@@ -1606,6 +1630,7 @@ bool initialize(AuroraBackend auroraBackend, bool allowCpu) {
 
 void shutdown() {
   g_initialized = false;
+  g_resampleUniformEpoch.fetch_add(1, std::memory_order_acq_rel);
   gfx::gpu_synchronize();
   dlss::shutdown();
   gpu_prof::shutdown();

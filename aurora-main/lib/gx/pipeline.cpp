@@ -62,7 +62,7 @@ gfx::CompiledPipeline create_pipeline(const PipelineConfig& config, const gfx::R
 
 void render(const DrawData& data, const wgpu::RenderPassEncoder& pass) {
   gfx::CompiledPipeline pipeline;
-  if (!gfx::get_pipeline(data.pipeline, pipeline)) {
+  if (!gfx::get_pipeline_cached(data.pipeline, pipeline)) {
     return;
   }
   const auto& resources = gfx::detail::resources();
