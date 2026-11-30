@@ -350,20 +350,22 @@ std::optional<size_t> FindOwner(const std::array<Slots, N>& table, const Binding
     return std::nullopt;
 }
 
-// Puts `b` into (action, slot). A binding already used by another action in the same profile is swapped: that
-// action receives the slot's previous binding (possibly empty). Returns the swapped action. A duplicate in the
-// same action's other slots is cleared. An invalid `b` just clears the slot.
+// Puts `b` into (action, slot). Columns are independent layouts: only another action holding `b` in the SAME
+// slot column is swapped (it receives this slot's previous binding, possibly empty); the same input in other
+// columns is left alone, so a key can mean different actions in different layouts. Returns the swapped action.
+// A duplicate in the same action's other slots is cleared. An invalid `b` just clears the slot.
 template <size_t N>
 std::optional<size_t> AssignSwap(std::array<Slots, N>& table, size_t action, size_t slot, const Binding& b) {
     if (action >= N || slot >= kSlots) return std::nullopt;
     const Binding previous = table[action][slot];
     std::optional<size_t> swapped;
     if (b.Valid()) {
-        if (const auto owner = FindOwner(table, b, action)) {
-            for (Binding& s : table[*owner]) {
-                if (s == b) s = previous;
+        for (size_t a = 0; a < N; ++a) {
+            if (a != action && table[a][slot] == b) {
+                table[a][slot] = previous;
+                swapped = a;
+                break;
             }
-            swapped = owner;
         }
         for (size_t i = 0; i < kSlots; ++i) {
             if (i != slot && table[action][i] == b) table[action][i] = {};

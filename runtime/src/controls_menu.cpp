@@ -335,10 +335,10 @@ void ApplyCapture(const InputMap::Binding& binding) {
 void BuildBindings(ListView& v, AimSettings::Settings& s, Edit& e, InputMap::Profile profile) {
     const bool pad = profile == InputMap::Profile::Gamepad;
     v.Section(pad ? "Gamepad / Joystick bindings" : "Keyboard and mouse bindings");
-    v.Note("Up to three bindings per action. Confirm or click rebinds the selected slot. Click the left stick, press Delete or right-click to clear. Conflicting bindings are swapped. X applies the page.");
+    v.Note("Up to three bindings per action. Confirm or click rebinds the selected slot. Click the left stick, press Delete or right-click to clear. Each column is its own layout: a clash is swapped only within the same column. X applies the page.");
     auto& table = s.bindings.For(profile);
     if (const size_t conflicts = InputMap::CountConflicts(table)) {
-        v.Info("Conflicts", std::to_string(conflicts) + " duplicate binding(s) in this profile", game_ui::kWarn);
+        v.Info("Shared inputs", std::to_string(conflicts) + " input(s) mapped to more than one action (pressing one triggers both)", game_ui::kWarn);
     }
     if (!g_status.empty()) v.Info("Last change", g_status, game_ui::kWarn);
 

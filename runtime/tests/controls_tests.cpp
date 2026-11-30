@@ -390,6 +390,11 @@ static void TestBindings() {
     CHECK(swapped == std::optional<size_t>(0));
     CHECK(table[1][0] == Key(4) && table[0][0] == Key(5));  // swapped, nothing lost
     CHECK(CountConflicts(table) == 0);
+    // Columns are independent: binding action 0's column-0 key into action 2's column 1 swaps nothing.
+    CHECK(!AssignSwap(table, 2, 1, Key(5)).has_value());
+    CHECK(table[0][0] == Key(5) && table[2][1] == Key(5));
+    CHECK(CountConflicts(table) == 1);
+    AssignSwap(table, 2, 1, Binding{});
     AssignSwap(table, 1, 1, Key(4));  // duplicate inside one action collapses
     CHECK(table[1][0] == Binding{} && table[1][1] == Key(4));
     AssignSwap(table, 1, 1, Binding{});  // clear
