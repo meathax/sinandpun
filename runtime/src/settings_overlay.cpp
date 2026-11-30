@@ -320,6 +320,8 @@ std::atomic<bool> g_sceneGlow{RuntimeConfigFile::SceneGlow()};
 bool g_enhancedBloom = RuntimeConfigFile::EnhancedBloom();
 int g_postFxMode = static_cast<int>(RuntimeConfigFile::PostFxMode());
 float g_postFxIntensity = RuntimeConfigFile::PostFxIntensity();
+bool g_postFxCurvature = RuntimeConfigFile::PostFxCurvature();
+bool g_postFxVignette = RuntimeConfigFile::PostFxVignette();
 bool g_hdHud = RuntimeConfigFile::HdHud();
 bool g_hdWorld = RuntimeConfigFile::HdWorld();
 // Built-in HD HUD pack (hd_hud/ next to the exe), registered below user texture packs.
@@ -385,7 +387,8 @@ void ApplyUpscaler() {
     ApplyHdHud(g_hdHud);
     ApplyHdWorld(g_hdWorld);
     aurora_set_enhanced_bloom(g_sceneGlow.load(std::memory_order_relaxed) && g_enhancementsEnabled && g_enhancedBloom);
-    aurora_set_post_fx(static_cast<uint32_t>(g_postFxMode), g_postFxIntensity / 100.0f);
+    aurora_set_post_fx(static_cast<uint32_t>(g_postFxMode), g_postFxIntensity / 100.0f, g_postFxCurvature,
+                       g_postFxVignette);
     const bool fsr = g_enhancementsEnabled && (g_upscaler == kUpscalerFsr1 || g_upscaler == kUpscalerTemporal);
     const bool dlss = g_enhancementsEnabled && g_upscaler == kUpscalerDlss;
     float factor = fsr ? RuntimeConfigFile::kFsrQualities[static_cast<size_t>(g_fsrQuality)].factor : 1.0f;
@@ -499,6 +502,8 @@ struct GraphicsState {
     bool enhancedBloom = g_enhancedBloom;
     int postFxMode = g_postFxMode;
     float postFxIntensity = g_postFxIntensity;
+    bool postFxCurvature = g_postFxCurvature;
+    bool postFxVignette = g_postFxVignette;
     bool hdHud = g_hdHud;
     bool hdWorld = g_hdWorld;
     bool generateMips = RuntimeConfigFile::GenerateMips();
@@ -548,6 +553,8 @@ GraphicsState CurrentGraphicsState() {
         .enhancedBloom = g_enhancedBloom,
         .postFxMode = g_postFxMode,
         .postFxIntensity = g_postFxIntensity,
+        .postFxCurvature = g_postFxCurvature,
+        .postFxVignette = g_postFxVignette,
         .hdHud = g_hdHud,
         .hdWorld = g_hdWorld,
         .generateMips = RuntimeConfigFile::GenerateMips(),
@@ -644,6 +651,8 @@ void ApplyGraphicsLive(GraphicsState next) {
     g_enhancedBloom = next.enhancedBloom;
     g_postFxMode = next.postFxMode;
     g_postFxIntensity = next.postFxIntensity;
+    g_postFxCurvature = next.postFxCurvature;
+    g_postFxVignette = next.postFxVignette;
     g_hdHud = next.hdHud;
     g_hdWorld = next.hdWorld;
     g_upscaler = next.upscaler;
@@ -731,12 +740,16 @@ void PersistGraphics(const GraphicsState& state) {
     RuntimeConfigFile::WriteSetting("video", "enhanced_bloom", state.enhancedBloom ? "true" : "false");
     userConfig.postFxMode = static_cast<uint32_t>(state.postFxMode);
     userConfig.postFxIntensity = state.postFxIntensity;
+    userConfig.postFxCurvature = state.postFxCurvature;
+    userConfig.postFxVignette = state.postFxVignette;
     {
         static constexpr const char* kPostFxNames[] = {"off", "crt", "cinematic", "both"};
         const int mode = std::clamp(state.postFxMode, 0, 3);
         RuntimeConfigFile::WriteSetting("video", "post_fx", kPostFxNames[mode]);
         RuntimeConfigFile::WriteSetting("video", "post_fx_intensity",
                                         std::to_string(static_cast<uint32_t>(std::lround(state.postFxIntensity))));
+        RuntimeConfigFile::WriteSetting("video", "post_fx_curvature", state.postFxCurvature ? "true" : "false");
+        RuntimeConfigFile::WriteSetting("video", "post_fx_vignette", state.postFxVignette ? "true" : "false");
     }
     userConfig.hdHud = state.hdHud;
     RuntimeConfigFile::WriteSetting("video", "hd_hud", state.hdHud ? "true" : "false");
@@ -790,6 +803,8 @@ bool GraphicsDraftDirty() {
              g_graphicsDraft.enhancedBloom == g_enhancedBloom &&
              g_graphicsDraft.postFxMode == g_postFxMode &&
              std::fabs(g_graphicsDraft.postFxIntensity - g_postFxIntensity) < 1e-4f &&
+             g_graphicsDraft.postFxCurvature == g_postFxCurvature &&
+             g_graphicsDraft.postFxVignette == g_postFxVignette &&
              g_graphicsDraft.hdHud == g_hdHud &&
              g_graphicsDraft.hdWorld == g_hdWorld &&
              g_graphicsDraft.generateMips == RuntimeConfigFile::GenerateMips() &&
@@ -1108,6 +1123,8 @@ void ResetEnhancementsPage() {
     g_enhancedBloom = false;
     g_postFxMode = 0;
     g_postFxIntensity = 65.0f;
+    g_postFxCurvature = false;
+    g_postFxVignette = false;
     ResetUpscaler();
     SystemSettings::Values sys = SystemSettings::Get();
     sys.msaa = 1;
@@ -1147,8 +1164,12 @@ void ResetEnhancementsPage() {
     RuntimeConfigFile::WriteSetting("video", "enhanced_bloom", "false");
     userConfig.postFxMode = 0;
     userConfig.postFxIntensity = 65.0f;
+    userConfig.postFxCurvature = false;
+    userConfig.postFxVignette = false;
     RuntimeConfigFile::WriteSetting("video", "post_fx", "off");
     RuntimeConfigFile::WriteSetting("video", "post_fx_intensity", "65");
+    RuntimeConfigFile::WriteSetting("video", "post_fx_curvature", "false");
+    RuntimeConfigFile::WriteSetting("video", "post_fx_vignette", "false");
     userConfig.generateMips = false;
     RuntimeConfigFile::WriteSetting("video", "generate_mips", "false");
     userConfig.textureReplacements = false;
@@ -1514,6 +1535,13 @@ void VisitEnhancementPreset(int tier, bool dlss, Visit visit) {
     visit(&GraphicsState::retainCulledGi, ultra);
     visit(&GraphicsState::textureReplacements, high);
     visit(&GraphicsState::generateMips, high);
+    // Screen style is tiered by cost: Low/Medium stay clean, High adds the cheap CRT pass, Ultra
+    // adds the full CRT + cinematic stack. Curvature/vignette stay off in every preset. Low and
+    // Medium keep the default 65% so an untouched config still recognises them as presets.
+    visit(&GraphicsState::postFxMode, ultra ? 3 : high ? 1 : 0);
+    visit(&GraphicsState::postFxIntensity, ultra ? 60.0f : high ? 55.0f : 65.0f);
+    visit(&GraphicsState::postFxCurvature, false);
+    visit(&GraphicsState::postFxVignette, false);
     // MSAA and anisotropic filtering belong to the Graphics preset; visiting them here made the two presets
     // overwrite each other (any Enhancement preset turned the Graphics preset into Custom and vice versa).
     visit(&GraphicsState::sharpeningEnabled, true);
@@ -1609,6 +1637,13 @@ void BuildEnhancementsPage(ListView& v) {
     if (v.Slider("Screen style strength", &g_graphicsDraft.postFxIntensity, 0.0f, 100.0f, 5.0f, "%.0f%%", 65.0f,
                  "Strength of the screen style pass.", 0, "65%") & kChanged) {
     }
+    const bool crtSelected = (g_graphicsDraft.postFxMode & 1) != 0;
+    v.Toggle("CRT screen curvature", &g_graphicsDraft.postFxCurvature, false,
+             "Optional tube-glass warp. Off keeps the image perfectly flat (recommended for pixel art).",
+             crtSelected ? 0u : game_ui::kRowDisabled);
+    v.Toggle("CRT vignette", &g_graphicsDraft.postFxVignette, false,
+             "Optional edge darkening. Off keeps uniform brightness to the screen edge.",
+             crtSelected ? 0u : game_ui::kRowDisabled);
     v.Toggle("Custom textures", &g_graphicsDraft.textureReplacements, false,
              "Loads replacement textures from texture_replacements/ next to Config.toml.", game_ui::kRowNextLaunch);
     v.Toggle("Generate missing texture mipmaps", &g_graphicsDraft.generateMips, false,

@@ -17,8 +17,9 @@ struct Uniforms {
   std::array<float, 4> params1{}; // god rays, particles, grain, anamorphic
   std::array<float, 4> grade{};   // tint rgb, strength
   std::array<float, 4> light{};   // light uv, decay, atmosphere
+  std::array<float, 4> params2{}; // curvature on, vignette on, amounts
 };
-static_assert(sizeof(Uniforms) == 80);
+static_assert(sizeof(Uniforms) == 96);
 
 constexpr const char* kShader = R"(
 struct Uniforms {
@@ -28,6 +29,7 @@ struct Uniforms {
     params1: vec4f,
     grade: vec4f,
     light: vec4f,
+    params2: vec4f,
 };
 @group(0) @binding(0) var src_samp: sampler;
 @group(0) @binding(1) var src: texture_2d<f32>;
@@ -68,36 +70,36 @@ fn sample_ca(uv: vec2f, amount: f32) -> vec3f {
 fn halation(uv: vec2f, radius: f32) -> vec3f {
     var sum = vec3f(0.0);
     let texel = 1.0 / max(U.resolution, vec2f(1.0));
-    for (var i = 0; i < 8; i++) {
-        let a = f32(i) * 0.785398;
+    for (var i = 0; i < 6; i++) {
+        let a = f32(i) * 1.047198;
         let c = textureSample(src, src_samp, uv + vec2f(cos(a), sin(a)) * radius * texel).rgb;
         sum += max(c - vec3f(0.62), vec3f(0.0));
     }
-    return sum * 0.125;
+    return sum * 0.1667;
 }
 
 fn god_rays(uv: vec2f, strength: f32) -> vec3f {
     let light_uv = U.light.xy;
-    let step = (light_uv - uv) / 10.0;
+    let step = (light_uv - uv) / 6.0;
     var p = uv;
     var sum = vec3f(0.0);
-    for (var i = 0; i < 10; i++) {
+    for (var i = 0; i < 6; i++) {
         p += step;
         let c = textureSample(src, src_samp, p).rgb;
-        sum += max(c - vec3f(0.68), vec3f(0.0)) * (1.0 - f32(i) / 10.0);
+        sum += max(c - vec3f(0.68), vec3f(0.0)) * (1.0 - f32(i) / 6.0);
     }
-    return sum * strength * 0.042;
+    return sum * strength * 0.065;
 }
 
 fn anamorphic(uv: vec2f, strength: f32) -> vec3f {
     var sum = vec3f(0.0);
     let texel = 1.0 / max(U.resolution, vec2f(1.0));
-    for (var i = 1; i <= 8; i++) {
-        let x = f32(i) * 3.0 * texel.x;
+    for (var i = 1; i <= 4; i++) {
+        let x = f32(i) * 5.0 * texel.x;
         sum += max(textureSample(src, src_samp, uv + vec2f(x, 0.0)).rgb - vec3f(0.72), vec3f(0.0));
         sum += max(textureSample(src, src_samp, uv - vec2f(x, 0.0)).rgb - vec3f(0.72), vec3f(0.0));
     }
-    return sum * strength * 0.012 * vec3f(0.55, 0.75, 1.0);
+    return sum * strength * 0.030 * vec3f(0.55, 0.75, 1.0);
 }
 
 fn particles(uv: vec2f, time: f32, strength: f32, atmosphere: f32) -> vec3f {
@@ -128,10 +130,17 @@ fn particles(uv: vec2f, time: f32, strength: f32, atmosphere: f32) -> vec3f {
     let intensity = U.params0.x;
     let crt = U.params0.y;
     let cinematic = U.params0.z;
-    var color = textureSample(src, src_samp, in.uv).rgb;
+    // Curvature stays optional. No early return here: WGSL requires uniform control flow for
+    // textureSample, so out-of-bounds samples are clamped and blackened at the end instead.
+    let d = in.uv - vec2f(0.5);
+    let warped = 0.5 + d * (1.0 + U.params2.z * dot(d, d));
+    let curved = U.params2.x > 0.5;
+    let outside = select(0.0, 1.0, curved && (warped.x < 0.0 || warped.x > 1.0 || warped.y < 0.0 || warped.y > 1.0));
+    let uv = clamp(select(in.uv, warped, curved), vec2f(0.0), vec2f(1.0));
+    var color = textureSample(src, src_samp, uv).rgb;
 
     if (crt > 0.5) {
-        color = sample_ca(in.uv, 0.6 + 1.0 * intensity);
+        color = sample_ca(uv, 0.6 + 1.0 * intensity);
         let source_y = max(U.source_size.y, 1.0);
         let scan_scale = max(U.resolution.y / source_y, 1.0);
         let phase = fract(in.pos.y / scan_scale);
@@ -144,27 +153,34 @@ fn particles(uv: vec2f, time: f32, strength: f32, atmosphere: f32) -> vec3f {
         else { mask = vec3f(0.82, 0.86, 1.0); }
         mask = mix(vec3f(1.0), mask, 0.25 + 0.40 * intensity);
         color = color * scan * mask * (1.04 + 0.10 * intensity);
-        color += halation(in.uv, 1.5 + 2.2 * intensity) * (0.30 * intensity);
+        color += halation(uv, 1.5 + 2.2 * intensity) * (0.30 * intensity);
     }
 
     if (cinematic > 0.5) {
-        color += god_rays(in.uv, U.params1.x * intensity);
-        color += anamorphic(in.uv, U.params1.w * intensity);
+        color += god_rays(uv, U.params1.x * intensity);
+        color += anamorphic(uv, U.params1.w * intensity);
         let neutral = vec3f(luma(color));
         color = mix(neutral, color, 1.0 + 0.10 * intensity);
         color = mix(color, color * U.grade.rgb, U.grade.a * intensity);
     }
 
-    color += particles(in.uv, U.params0.w, U.params1.y, U.light.w) * intensity;
+    color += particles(uv, U.params0.w, U.params1.y, U.light.w) * intensity;
     let grain = (hash21(in.pos.xy + fract(U.params0.w) * 97.0) - 0.5) * 0.045 * U.params1.z * intensity;
     color += vec3f(grain);
 
-    return vec4f(clamp(color, vec3f(0.0), vec3f(1.0)), 1.0);
+    if (U.params2.y > 0.5) {
+        let r2 = dot(in.uv - vec2f(0.5), in.uv - vec2f(0.5));
+        color *= pow(clamp(1.0 - 0.85 * U.params2.w * r2, 0.0, 1.0), 1.4);
+    }
+
+    return vec4f(clamp(color, vec3f(0.0), vec3f(1.0)) * (1.0 - outside), 1.0);
 }
 )";
 
 std::atomic_uint32_t g_mode{0};
 std::atomic<float> g_intensity{0.f};
+std::atomic_bool g_curvature{false};
+std::atomic_bool g_vignette{false};
 
 wgpu::BindGroupLayout g_bindGroupLayout;
 wgpu::RenderPipeline g_pipeline;
@@ -177,10 +193,13 @@ size_t g_targetIndex = 0;
 void set_settings(const Settings& settings) noexcept {
   g_mode.store(settings.mode, std::memory_order_release);
   g_intensity.store(std::clamp(settings.intensity, 0.f, 1.f), std::memory_order_release);
+  g_curvature.store(settings.curvature, std::memory_order_release);
+  g_vignette.store(settings.vignette, std::memory_order_release);
 }
 
 Settings settings() noexcept {
-  return {g_mode.load(std::memory_order_acquire), g_intensity.load(std::memory_order_acquire)};
+  return {g_mode.load(std::memory_order_acquire), g_intensity.load(std::memory_order_acquire),
+          g_curvature.load(std::memory_order_acquire), g_vignette.load(std::memory_order_acquire)};
 }
 
 void initialize() {
@@ -281,6 +300,8 @@ const TextureWithSampler& dispatch(const wgpu::CommandEncoder& encoder, const Te
   uniforms.sourceSize = {static_cast<float>(source.size.width), static_cast<float>(source.size.height)};
   uniforms.params0 = {current.intensity, crt ? 1.f : 0.f, cinematic ? 1.f : 0.f, timeSeconds};
   uniforms.params1 = {1.f, 1.f, 0.55f, 1.f};
+  uniforms.params2 = {current.curvature ? 1.f : 0.f, current.vignette ? 1.f : 0.f,
+                      0.06f + 0.10f * current.intensity, 0.25f + 0.40f * current.intensity};
   if (atmosphere == AURORA_ATMOSPHERE_UNDERWATER) {
     uniforms.grade = {0.80f, 0.97f, 1.05f, 0.12f};
     uniforms.light = {0.5f, 0.10f, 0.9f, 1.f};

@@ -50,7 +50,7 @@ Open **Options → Enhancements** to choose the effects you want.
 - **Bounce lighting.** Screen-space or ray-traced global illumination lets nearby surfaces pick up each other's color. Ray tracing can retain scenery that has moved out of view, so it can still contribute light.
 - **Materials and combat lighting.** Glossy armor catches reflections, shot impacts and explosions briefly light nearby surfaces, and contact shadows ground characters in the scene.
 - **Stage atmosphere.** Moving patterns of light play across underwater surfaces in Stage 2. Distance haze gives the scenery in Stage 5 more depth.
-- **Retro and cinematic screen styles.** CRT Royale adds beam scanlines, an aperture-grille mask, phosphor halation and edge chromatic aberration with no screen curvature or vignette. Cinematic adds radial god rays, drifting underwater/dust particles, anamorphic bloom, film grain and a per-stage colour grade. Both are one final-image pass with a strength slider.
+- **Retro and cinematic screen styles.** CRT Royale adds beam scanlines, an aperture-grille mask, phosphor halation and edge chromatic aberration with no screen curvature or vignette by default. Optional curvature and vignette toggles can be turned on. Cinematic adds radial god rays, drifting underwater/dust particles, anamorphic bloom, film grain and a per-stage colour grade. Both are one final-image pass with a strength slider, and the enhancement presets enable CRT at High and both styles at Ultra.
 - **High-refresh presentation.** On supported NVIDIA hardware, D3D12 frame generation adds intermediate frames for smoother motion, with Reflex to manage latency.
 
 ## 4K HUD

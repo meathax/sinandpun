@@ -55,8 +55,8 @@
 static std::atomic<bool> s_enhancedBloom{false};
 extern "C" bool aurora_enhanced_bloom_enabled() { return s_enhancedBloom.load(std::memory_order_relaxed); }
 extern "C" void aurora_set_enhanced_bloom(bool enabled) { s_enhancedBloom.store(enabled); }
-extern "C" void aurora_set_post_fx(uint32_t mode, float intensity) {
-  aurora::webgpu::post_fx::set_settings({mode, intensity});
+extern "C" void aurora_set_post_fx(uint32_t mode, float intensity, bool curvature, bool vignette) {
+  aurora::webgpu::post_fx::set_settings({mode, intensity, curvature, vignette});
 }
 
 namespace aurora {

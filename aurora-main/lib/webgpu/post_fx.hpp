@@ -15,6 +15,9 @@ struct Settings {
   uint32_t mode = 0;
   // 0..1 user strength.
   float intensity = 0.f;
+  // Optional CRT corrections; both default off so the image stays flat and vignette-free.
+  bool curvature = false;
+  bool vignette = false;
 };
 
 void set_settings(const Settings& settings) noexcept;
