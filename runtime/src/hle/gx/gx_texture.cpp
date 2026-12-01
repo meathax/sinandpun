@@ -734,6 +734,33 @@ extern "C" void GX__GetTexObjAll_80170bf8(uint32_t oa, uint32_t dp, uint32_t wp,
 SIN_DISABLED_NATIVE_OVERRIDE_VOID(80170bf8, GX__GetTexObjAll_80170bf8, (uint32_t oa, uint32_t dp, uint32_t wp, uint32_t hp, uint32_t fp, uint32_t wsp, uint32_t wtp, uint32_t mp), (oa, dp, wp, hp, fp, wsp, wtp, mp));
 
 extern "C" void GX__GetTexObjLODAll_80170cbc(uint32_t oa, uint32_t mifp, uint32_t mafp, uint32_t milp, uint32_t malp, uint32_t lbp, uint32_t bcp, uint32_t elp, uint32_t map) {
+    if (GxWorker::ShouldDefer()) {
+        // GXInitTexObj* write the guest struct synchronously on this thread (InitTexObjSplit), so
+        // its bytes already hold every LOD field the worker's metadata would; decode them, as the
+        // SDK's GXGetTexObjLODAll does, instead of joining the worker. The only difference from the
+        // host metadata is that the LODs come back in the struct's hardware precision (1/16, bias
+        // 1/32), which is what the console returns. Only words 0/1 are decoded (same bit layout as
+        // ExtractTexObjMetaFromGuest, whose format-validity gate would zero valid LOD fields); an
+        // unreadable struct yields zeros, the same values the failure path writes.
+        TexObjMeta meta{};
+        try {
+            const uint32_t word0 = Memory::Read32(oa);
+            const uint32_t word1 = Memory::Read32(oa + 4u);
+            static constexpr uint8_t kHwToGxMinFilter[] = {0, 2, 4, 0, 1, 3, 5, 0};
+            meta.minFilter = kHwToGxMinFilter[(word0 >> 5) & 7];
+            meta.magFilter = (word0 >> 4) & 1;
+            meta.minLod = static_cast<float>(word1 & 0xFF) / 16.0f;
+            meta.maxLod = static_cast<float>((word1 >> 8) & 0xFF) / 16.0f;
+            meta.lodBias = static_cast<float>(static_cast<int8_t>((word0 >> 9) & 0xFF)) / 32.0f;
+            meta.biasClamp = ((word0 >> 21) & 1) != 0;
+            meta.edgeLod = ((word0 >> 8) & 1) == 0;
+            meta.maxAniso = (word0 >> 19) & 0x3;
+        } catch (...) {
+            meta = TexObjMeta{};
+        }
+        if (mifp) Memory::Write32(mifp, meta.minFilter); if (mafp) Memory::Write32(mafp, meta.magFilter); if (milp) Memory::WriteFloat32(milp, meta.minLod); if (malp) Memory::WriteFloat32(malp, meta.maxLod); if (lbp) Memory::WriteFloat32(lbp, meta.lodBias); if (bcp) Memory::Write8(bcp, meta.biasClamp ? 1 : 0); if (elp) Memory::Write8(elp, meta.edgeLod ? 1 : 0); if (map) Memory::Write32(map, meta.maxAniso);
+        return;
+    }
     GX_SYNC_INLINE();
     std::lock_guard<std::mutex> guard(g_texObjMutex);
     TexObjMeta meta;
