@@ -25,6 +25,7 @@
 #include "webgpu/dlss.hpp"
 #include "webgpu/reflex.hpp"
 #include "webgpu/metalfx.hpp"
+#include "webgpu/post_fx.hpp"
 #include "webgpu/upscale.hpp"
 #include <webgpu/webgpu_cpp.h>
 #endif
@@ -43,6 +44,7 @@
 #include <magic_enum.hpp>
 
 #include <array>
+#include <cmath>
 #include <cstdio>
 #include <mutex>
 #include <optional>
@@ -53,6 +55,9 @@
 static std::atomic<bool> s_enhancedBloom{false};
 extern "C" bool aurora_enhanced_bloom_enabled() { return s_enhancedBloom.load(std::memory_order_relaxed); }
 extern "C" void aurora_set_enhanced_bloom(bool enabled) { s_enhancedBloom.store(enabled); }
+extern "C" void aurora_set_post_fx(uint32_t mode, float intensity, bool curvature, bool vignette) {
+  aurora::webgpu::post_fx::set_settings({mode, intensity, curvature, vignette});
+}
 
 namespace aurora {
 AuroraConfig g_config;
@@ -67,6 +72,33 @@ constexpr Module Log{"aurora"};
 using webgpu::g_device;
 using webgpu::g_queue;
 using webgpu::g_surface;
+
+// Headless benchmark presentation: draw the final present passes into an offscreen ring instead of
+// a swapchain. A hidden window is composited/throttled like a background window, which would cap
+// presents at the desktop rate and make uncapped measurements meaningless.
+std::array<wgpu::Texture, 3> g_headlessTargets;
+size_t g_headlessTargetIndex = 0;
+
+wgpu::Texture headless_present_target(uint32_t width, uint32_t height, wgpu::TextureFormat format) {
+  if (width == 0 || height == 0) {
+    return {};
+  }
+  auto& target = g_headlessTargets[g_headlessTargetIndex++ % g_headlessTargets.size()];
+  if (!target || target.GetWidth() != width || target.GetHeight() != height || target.GetFormat() != format) {
+    const wgpu::TextureDescriptor desc{
+        .label = "Headless present target",
+        .usage = wgpu::TextureUsage::RenderAttachment | wgpu::TextureUsage::TextureBinding |
+                 wgpu::TextureUsage::CopySrc,
+        .dimension = wgpu::TextureDimension::e2D,
+        .size = {width, height, 1},
+        .format = format,
+        .mipLevelCount = 1,
+        .sampleCount = 1,
+    };
+    target = g_device.CreateTexture(&desc);
+  }
+  return target;
+}
 
 // Last presented picture rectangle as fractions of the surface (left, top, width, height); mouse mapping reads it.
 std::mutex g_presentVpMutex;
@@ -180,6 +212,20 @@ webgpu::upscale::Result dlss_dispatch(wgpu::CommandEncoder& encoder, const webgp
   const bool changedVelocity = g_dlss.hadVelocity != static_cast<bool>(params.velocity) ||
       (params.velocity && params.velocityRect != g_dlss.lastVelocityRect);
   params.reset = !g_dlss.wasActive || g_dlss.hadSeparateHud != separateHud || skippedHistory || changedVelocity;
+  if (static const bool mvDebug = std::getenv("SIN_MV_DEBUG") != nullptr; mvDebug) {
+    static uint32_t frames = 0, resets[5]{};
+    resets[0] += !g_dlss.wasActive;
+    resets[1] += g_dlss.hadSeparateHud != separateHud;
+    resets[2] += skippedHistory;
+    resets[3] += changedVelocity;
+    resets[4] += static_cast<bool>(params.velocity);
+    if (++frames % 60 == 0) {
+      std::fprintf(stderr, "[mv-dlss] resets inactive=%u hud=%u skipped=%u changed=%u velocity=%u vf=%llu pvf=%llu\n",
+                   resets[0], resets[1], resets[2], resets[3], resets[4],
+                   (unsigned long long)gx::g_velocityFrame, (unsigned long long)gx::g_presentedVelocityFrame);
+      std::fill(std::begin(resets), std::end(resets), 0u);
+    }
+  }
   webgpu::dlss::set_jitter_enabled(true, params.renderWidth, params.outputWidth);
   if (!webgpu::dlss::dispatch(encoder, params, g_dlss.output)) {
     g_dlss.wasActive = false;
@@ -635,14 +681,28 @@ bool begin_frame_gx() noexcept {
 
 bool begin_frame() noexcept { return begin_frame_window() && begin_frame_gx(); }
 
-void end_frame_gx(imgui::DrawData imguiDrawData, uint64_t reflexFrame) noexcept {
-  ZoneScoped;
 #ifdef AURORA_ENABLE_GX
+// Set by end_frame_gx_flush, consumed by end_frame_gx (both on the GX producer thread).
+bool g_endFrameFlushed = false;
+#endif
+
+void end_frame_gx_flush() noexcept {
+#ifdef AURORA_ENABLE_GX
+  if (g_endFrameFlushed) return;
   gx::flush_texture_destructions();
   gx::fifo::drain();
   gx::fifo::end_frame();
   gx::texture::end_frame();
   gfx::finish();
+  g_endFrameFlushed = true;
+#endif
+}
+
+void end_frame_gx(imgui::DrawData imguiDrawData, uint64_t reflexFrame) noexcept {
+  ZoneScoped;
+#ifdef AURORA_ENABLE_GX
+  end_frame_gx_flush();
+  g_endFrameFlushed = false;
   const auto pixelPerfectGui = gfx::pixel_perfect_gui_present();
 
   // A display copy (the XFB) is what reaches the screen; post-copy EFB draws must not leak in.
@@ -709,7 +769,7 @@ void end_frame_gx(imgui::DrawData imguiDrawData, uint64_t reflexFrame) noexcept 
                      const gfx::InterpolationReplay& replay) {
     const auto presentMode = webgpu::g_graphicsConfig.surfaceConfiguration.presentMode;
     const bool blockingPresent = presentMode == wgpu::PresentMode::Fifo || presentMode == wgpu::PresentMode::FifoRelaxed;
-    if (replay.nativeUncapped) gfx::presentation::request_native_surface();
+    if (replay.nativeUncapped && !g_config.startHidden) gfx::presentation::request_native_surface();
     const auto present = [&](wgpu::CommandEncoder& encoder, bool finalPresent, bool show) {
       webgpu::dlss::fg_render_frame(reflexFrame);
       using M = reflex::Marker;
@@ -733,13 +793,20 @@ void end_frame_gx(imgui::DrawData imguiDrawData, uint64_t reflexFrame) noexcept 
       auto surfaceStatus = wgpu::SurfaceGetCurrentTextureStatus::Error;
       uint64_t surfaceWaitNanos = 0;
       const auto& surfaceConfig = webgpu::g_graphicsConfig.surfaceConfiguration;
-      if (show && window::is_presentable())
+      const bool headless = show && g_config.startHidden;
+      if (headless) {
+        currentTexture = headless_present_target(surfaceConfig.width, surfaceConfig.height, surfaceConfig.format);
+        if (currentTexture) {
+          currentView = currentTexture.CreateView();
+        }
+      } else if (show && window::is_presentable()) {
         currentTexture = webgpu::dlss::fg_target(surfaceConfig.width, surfaceConfig.height, surfaceConfig.format);
-      const bool nativePresenter = static_cast<bool>(currentTexture);
+      }
+      const bool nativePresenter = !headless && static_cast<bool>(currentTexture);
       if (nativePresenter) {
         currentView = currentTexture.CreateView();
-      } else if (show) {
-        auto acquired=gfx::presentation::take_native_surface(!replay.nativeUncapped);
+      } else if (show && !headless) {
+        auto acquired=gfx::presentation::take_native_surface(true, replay.nativeUncapped ? 4000u : UINT32_MAX);
         if (acquired) {
           acquiredAsync=true;
           presentSurface=std::move(acquired->surface);
@@ -821,6 +888,22 @@ void end_frame_gx(imgui::DrawData imguiDrawData, uint64_t reflexFrame) noexcept 
             presentBindGroup = webgpu::create_copy_bind_group(*gameImage);
           }
           if (gameImage != nullptr) {
+            static const char* const postFxCapture = std::getenv("SIN_POSTFX_CAPTURE");
+            static const auto postFxCaptureStart = gfx::presentation::now_nanos();
+            static bool postFxCaptured = false;
+            if (postFxCapture != nullptr && *postFxCapture != '\0' && !postFxCaptured &&
+                gfx::presentation::now_nanos() - postFxCaptureStart >= 30'000'000'000ull) {
+              webgpu::upscale::request_capture(postFxCapture);
+              postFxCaptured = true;
+            }
+            const auto fx = webgpu::post_fx::settings();
+            if (fx.mode != 0) {
+              const auto fxWidth = static_cast<uint32_t>(std::lround(std::max(viewport.width, 1.f)));
+              const auto fxHeight = static_cast<uint32_t>(std::lround(std::max(viewport.height, 1.f)));
+              const float fxTime = static_cast<float>(gfx::presentation::now_nanos() / 1000000000.0);
+              gameImage = &webgpu::post_fx::dispatch(encoder, *gameImage, fxWidth, fxHeight, fxTime);
+              presentBindGroup = webgpu::create_copy_bind_group(*gameImage);
+            }
             webgpu::upscale::capture_encode(encoder, *gameImage);
           }
         }
@@ -913,7 +996,7 @@ void end_frame_gx(imgui::DrawData imguiDrawData, uint64_t reflexFrame) noexcept 
       }
 
       webgpu::dlss::capture_fg(encoder, currentTexture, window::frame_generation_window());
-      if (finalPresent) {
+      if (finalPresent || replay.scenePresentOnly) {
         webgpu::gpu_prof::frame_end(encoder);
       }
       const wgpu::CommandBufferDescriptor cmdBufDescriptor{.label = "Redraw command buffer"};
@@ -933,10 +1016,13 @@ void end_frame_gx(imgui::DrawData imguiDrawData, uint64_t reflexFrame) noexcept 
       }
       webgpu::dlss::after_submit();
       webgpu::dlss::present_fg(blockingPresent);
-      if (finalPresent) {
+      if (finalPresent || replay.scenePresentOnly) {
         webgpu::gpu_prof::after_submit();
       }
-      if (nativePresenter) {
+      if (headless) {
+        gfx::after_present();
+        gfx::presentation::record_present(false);
+      } else if (nativePresenter) {
         gfx::after_present();
         gfx::presentation::record_present(false);
       } else if (canPresent && g_surface) {
@@ -1166,6 +1252,16 @@ void aurora_end_frame() { aurora::end_frame(); }
 bool aurora_begin_frame_window() { return aurora::begin_frame_window(); }
 
 bool aurora_begin_frame_gx() { return aurora::begin_frame_gx(); }
+
+void aurora_end_frame_gx_flush() { aurora::end_frame_gx_flush(); }
+
+bool aurora_frame_window_steady() {
+#ifdef AURORA_ENABLE_GX
+  return aurora::window::is_presentable() && !aurora::window::is_paused() && static_cast<bool>(aurora::g_surface);
+#else
+  return true;
+#endif
+}
 
 AuroraImguiFrame* aurora_end_frame_window() {
 #ifdef AURORA_ENABLE_GX

@@ -19,4 +19,7 @@ bool GameDataAvailable();
 using PrepareFolder = bool (*)(const std::filesystem::path&, std::string&);
 bool Run(PrepareFolder prepareFolder);
 
+// A disc image or folder to import as soon as Run starts (the launcher's --game for a game that was never prepared).
+void SetInitialImage(const std::filesystem::path& image);
+
 }  // namespace first_run_launcher

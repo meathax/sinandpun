@@ -16,11 +16,15 @@ enum Phase : int {
     kPhaseDvd,           // host disc reads on the guest thread
     kPhaseRso,           // stage module link
     kPhaseAlarm,         // alarm/audio service inside the pace wait
+    kPhaseViWait,        // guest VIWaitForRetrace (the game's own retrace wait)
+    kPhaseGxSync,        // game thread waiting for the GX worker to drain (GxWorker::Sync)
     kPhaseCount
 };
 
 bool Enabled() noexcept;
 void AddPhase(Phase phase, std::chrono::steady_clock::duration d) noexcept;
+// Counts one guest VIWaitForRetrace call in the current guest frame (diagnostics only).
+void NoteViWait() noexcept;
 void NoteDvdRead(std::chrono::steady_clock::duration d, uint32_t bytes) noexcept;
 // Call once per guest frame, after pacing. Records the interval and emits the spike line.
 void OnGuestFrame() noexcept;

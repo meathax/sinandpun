@@ -163,6 +163,14 @@ void aurora_set_contact_shadow(bool enabled);
 void aurora_set_water_frame(uint32_t frame);
 void aurora_set_stage_atmosphere(bool enabled);
 void aurora_set_pixel_lighting(bool enabled);
+// Scene lighting effects (applied after GI on the main 3D pass): ray-traced sun shadows, ray-traced
+// ambient occlusion, dynamic emissive lights from shots/explosions, froxel volumetric lighting.
+void aurora_set_rt_shadows(bool enabled);
+void aurora_set_rt_ambient_occlusion(bool enabled);
+void aurora_set_dynamic_lights(bool enabled);
+void aurora_set_volumetric_lighting(bool enabled);
+// Normal/gloss/cavity maps (<name>_m.dds) shipped beside HD replacement textures; needs per-pixel lighting.
+void aurora_set_material_maps(bool enabled);
 // Rebuilds magnified HUD/text/reticle texture edges at output resolution (orthographic draws only).
 void aurora_set_sharp_hud(bool enabled);
 bool aurora_sharp_hud_enabled(void);
@@ -174,6 +182,9 @@ bool aurora_retain_culled_gi_enabled(void);
 typedef bool (*AuroraRtCameraProvider)(float* worldToView, uint32_t* scene);
 void aurora_set_rt_camera_provider(AuroraRtCameraProvider provider);
 bool aurora_strong_bounce_enabled(void);
+// Final-image style pass: mode 0 off, 1 CRT, 2 cinematic, 3 both; intensity 0..1. Curvature and
+// vignette are optional CRT corrections (off by default: no geometry warp, no vignette).
+void aurora_set_post_fx(uint32_t mode, float intensity, bool curvature, bool vignette);
 void aurora_set_enhanced_bloom(bool enabled);
 void aurora_set_disable_copy_filter(bool disabled);
 bool aurora_get_disable_copy_filter();

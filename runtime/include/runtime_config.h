@@ -75,6 +75,11 @@ struct RuntimeUserConfig {
     std::optional<bool> sceneGlow;
     std::optional<bool> enhancedBloom;
     std::optional<bool> sharpeningEnabled;
+    // video.post_fx: off | crt | cinematic | both; video.post_fx_intensity: 0-100.
+    std::optional<uint32_t> postFxMode;
+    std::optional<float> postFxIntensity;
+    std::optional<bool> postFxCurvature;
+    std::optional<bool> postFxVignette;
     std::optional<bool> ambientOcclusion;
     std::optional<bool> globalIllumination;
     std::optional<bool> rayTracedGi;
@@ -85,6 +90,11 @@ struct RuntimeUserConfig {
     std::optional<bool> probeMaterials;
     std::optional<bool> combatLight;
     std::optional<bool> contactShadow;
+    std::optional<bool> rtShadows;
+    std::optional<bool> materialMaps;
+    std::optional<bool> rtAmbientOcclusion;
+    std::optional<bool> dynamicLights;
+    std::optional<bool> volumetricLighting;
     std::optional<bool> stageAtmosphere;
     std::optional<bool> pixelLighting;
     std::optional<bool> hdHud;
@@ -101,6 +111,7 @@ struct RuntimeUserConfig {
     std::optional<float> audioVoicesVolume;
     std::optional<bool> audioMuted;
     std::optional<bool> audioMixWorker;
+    std::optional<int32_t> audioVoiceLanguage;
     std::optional<bool> attenuateMusicWhenMediaPlays;
     // Real Wii Remotes passed through to the game's own Bluetooth stack. Off hands
     // Nintendo controllers (e.g. the Wii U Pro Controller) to SDL as plain gamepads.
@@ -127,6 +138,12 @@ struct RuntimeUserConfig {
     // configs written before per-port bindings keep applying to every port unchanged.
     std::array<std::array<std::optional<std::string>, 12>, 4> controllerPortButtons;
     std::optional<bool> enhancedCoop;
+    // [cheats] (Options > Cheats, runtime/src/hle/sin_cheats.cpp).
+    std::optional<bool> cheatInfiniteHp;
+    std::optional<bool> cheatInvincible;
+    std::optional<bool> cheatQuickCharge;
+    std::optional<bool> cheatSpeedUp;
+    std::optional<int64_t> cheatDestroyedStep;
     std::optional<int64_t> secondRemote;
     std::optional<bool> rumbleEnabled;
     // Shake a motion controller to press the D-pad, like shaking a Wii Remote.
@@ -697,6 +714,14 @@ inline void EnsureConfigFile() {
               "display_mode = \"windowed\"\n"
               "graphics_api = \"auto\"\n"
               "skip_unready_pipelines = true\n"
+              "# Final-image style pass: off, crt (CRT-Royale scanlines/mask/halation), cinematic\n"
+              "# (god rays, atmosphere particles, anamorphic bloom, grain, colour grade) or both.\n"
+              "# post_fx_intensity is 0-100. The pass draws no geometry distortion or vignette.\n"
+              "post_fx = \"off\"\n"
+              "post_fx_intensity = 65\n"
+              "# Optional CRT corrections. Off keeps the image flat and vignette-free.\n"
+              "post_fx_curvature = false\n"
+              "post_fx_vignette = false\n"
               "vsync = false\n"
               "# Runs GX command processing on its own thread. Read once, at startup.\n"
               "gx_worker = true\n"
@@ -713,6 +738,7 @@ inline void EnsureConfigFile() {
               "[audio]\n"
               "volume = 1.0\n"
               "muted = false\n"
+              "voice_language = \"english\"\n"
               "# Runs the AX/DSP voice mix on its own thread, joined before the\n"
               "# guest can observe it. Set to false to mix inline on the guest\n"
               "# thread exactly as the runtime did before.\n"
@@ -782,6 +808,11 @@ inline RuntimeUserConfig ParseConfigDocument(const toml::value& document) {
     }
 
     config.enhancedCoop = FindConfigValue<bool>(document, "controller", "enhanced_coop");
+    config.cheatInfiniteHp = FindConfigValue<bool>(document, "cheats", "infinite_hp");
+    config.cheatInvincible = FindConfigValue<bool>(document, "cheats", "invincible");
+    config.cheatQuickCharge = FindConfigValue<bool>(document, "cheats", "quick_charge");
+    config.cheatSpeedUp = FindConfigValue<bool>(document, "cheats", "speed_up");
+    config.cheatDestroyedStep = FindConfigValue<int64_t>(document, "cheats", "destroyed_step");
     config.secondRemote = FindConfigValue<int64_t>(document, "controller", "second_remote");
     config.rumbleEnabled = FindConfigValue<bool>(document, "controller", "rumble");
     config.motionTrick = FindConfigValue<bool>(document, "controller", "motion_trick");
@@ -975,12 +1006,29 @@ inline RuntimeUserConfig ParseConfigDocument(const toml::value& document) {
     config.probeMaterials = FindConfigValue<bool>(document, "video", "probe_materials");
     config.combatLight = FindConfigValue<bool>(document, "video", "combat_light");
     config.contactShadow = FindConfigValue<bool>(document, "video", "contact_shadow");
+    config.rtShadows = FindConfigValue<bool>(document, "video", "rt_shadows");
+    config.materialMaps = FindConfigValue<bool>(document, "video", "material_maps");
+    config.rtAmbientOcclusion = FindConfigValue<bool>(document, "video", "rt_ambient_occlusion");
+    config.dynamicLights = FindConfigValue<bool>(document, "video", "dynamic_lights");
+    config.volumetricLighting = FindConfigValue<bool>(document, "video", "volumetric_lighting");
     config.stageAtmosphere = FindConfigValue<bool>(document, "video", "stage_atmosphere");
     config.pixelLighting = FindConfigValue<bool>(document, "video", "per_pixel_lighting");
     config.hdHud = FindConfigValue<bool>(document, "video", "hd_hud");
     config.hdWorld = FindConfigValue<bool>(document, "video", "hd_world");
     config.sceneGlow = FindConfigValue<bool>(document, "video", "scene_glow");
     config.enhancedBloom = FindConfigValue<bool>(document, "video", "enhanced_bloom");
+    if (auto value = FindConfigValue<std::string>(document, "video", "post_fx")) {
+        const auto& text = *value;
+        if (text == "crt") config.postFxMode = 1;
+        else if (text == "cinematic") config.postFxMode = 2;
+        else if (text == "both") config.postFxMode = 3;
+        else config.postFxMode = 0;
+    }
+    if (auto value = FindConfigFloat(document, "video", "post_fx_intensity")) {
+        config.postFxIntensity = std::clamp(*value, 0.f, 100.f);
+    }
+    config.postFxCurvature = FindConfigValue<bool>(document, "video", "post_fx_curvature");
+    config.postFxVignette = FindConfigValue<bool>(document, "video", "post_fx_vignette");
     config.generateMips = FindConfigValue<bool>(document, "video", "generate_mips");
     config.textureReplacements = FindConfigValue<bool>(document, "video", "texture_replacements");
     config.textureDumps = FindConfigValue<bool>(document, "video", "texture_dumps");
@@ -1000,6 +1048,12 @@ inline RuntimeUserConfig ParseConfigDocument(const toml::value& document) {
     config.audioVoicesVolume = readVolume("voices_volume");
     config.audioMuted = FindConfigValue<bool>(document, "audio", "muted");
     config.audioMixWorker = FindConfigValue<bool>(document, "audio", "mix_worker");
+    if (const auto lang = FindConfigValue<std::string>(document, "audio", "voice_language")) {
+        std::string lower = *lang;
+        for (char& ch : lower) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+        if (lower == "japanese" || lower == "jp") config.audioVoiceLanguage = 0;
+        else if (lower == "english" || lower == "en") config.audioVoiceLanguage = 1;
+    }
     config.attenuateMusicWhenMediaPlays =
         FindConfigValue<bool>(document, "audio", "attenuate_music_when_media_plays");
     config.wiiRemotes = FindConfigValue<bool>(document, "controller", "wii_remotes");
@@ -1495,6 +1549,12 @@ inline bool SetAudioMixWorker(bool value) {
     return WriteSetting("audio", "mix_worker", value ? "true" : "false");
 }
 
+inline bool SetVoiceLanguage(int32_t value) {
+    value = value == 0 ? 0 : 1;
+    Mutable().audioVoiceLanguage = value;
+    return WriteSetting("audio", "voice_language", FormatString(value == 0 ? "japanese" : "english"));
+}
+
 inline bool SetAttenuateMusicWhenMediaPlays(bool value) {
     Mutable().attenuateMusicWhenMediaPlays = value;
     return WriteSetting("audio", "attenuate_music_when_media_plays", value ? "true" : "false");
@@ -1634,6 +1694,11 @@ inline bool AudioMixWorkerEnabled(bool fallback = true) {
     return Get().audioMixWorker.value_or(fallback);
 }
 
+// In-game voice language: 0 = Japanese, 1 = English (matches g_pSysGlobals + 0x104).
+inline int32_t VoiceLanguage(int32_t fallback = 1) {
+    return Get().audioVoiceLanguage.value_or(fallback) == 0 ? 0 : 1;
+}
+
 inline bool GxWorkerEnabled(bool fallback = true) {
     return Get().gxWorker.value_or(fallback);
 }
@@ -1767,26 +1832,37 @@ inline bool ShowFps(bool fallback = true) {
     return Get().showFps.value_or(fallback);
 }
 
+// Fallbacks below equal the Medium enhancement preset (settings_overlay.cpp VisitEnhancementPreset tier 1),
+// so an untouched config shows Medium, and Reset page returns to it.
 inline bool EnhancementsEnabled() { return Get().enhancementsEnabled.value_or(true); }
 inline bool SharpeningEnabled() { return Get().sharpeningEnabled.value_or(true); }
 inline bool AmbientOcclusion() { return Get().ambientOcclusion.value_or(false); }
 inline bool GlobalIllumination() { return Get().globalIllumination.value_or(false); }
 inline bool RayTracedGi() { return Get().rayTracedGi.value_or(false); }
 inline bool RetainCulledGi() { return Get().retainCulledGi.value_or(false); }
-inline bool StrongBounce() { return Get().strongBounce.value_or(true); }
+inline bool StrongBounce() { return Get().strongBounce.value_or(false); }
 inline bool ProjectedCaustics() { return Get().projectedCaustics.value_or(false); }
-inline bool SurfaceHighlights() { return Get().surfaceHighlights.value_or(false); }
+inline bool SurfaceHighlights() { return Get().surfaceHighlights.value_or(true); }
 inline bool ProbeMaterials() { return Get().probeMaterials.value_or(false); }
-inline bool CombatLight() { return Get().combatLight.value_or(false); }
+inline bool CombatLight() { return Get().combatLight.value_or(true); }
 inline bool ContactShadow() { return Get().contactShadow.value_or(false); }
-inline bool StageAtmosphere() { return Get().stageAtmosphere.value_or(false); }
-inline bool PixelLighting() { return Get().pixelLighting.value_or(false); }
+inline bool RtShadows() { return Get().rtShadows.value_or(false); }
+inline bool MaterialMaps() { return Get().materialMaps.value_or(true); }
+inline bool RtAmbientOcclusion() { return Get().rtAmbientOcclusion.value_or(false); }
+inline bool DynamicLights() { return Get().dynamicLights.value_or(true); }
+inline bool VolumetricLighting() { return Get().volumetricLighting.value_or(false); }
+inline bool StageAtmosphere() { return Get().stageAtmosphere.value_or(true); }
+inline bool PixelLighting() { return Get().pixelLighting.value_or(true); }
 // Built-in high-resolution HUD/GUI textures from hd_hud/ beside the executable (default on).
 inline bool HdHud() { return Get().hdHud.value_or(true); }
 // Built-in HD environment, object and character textures from hd_world/ beside the executable (default on).
 inline bool HdWorld() { return Get().hdWorld.value_or(true); }
 inline bool SceneGlow() { return Get().sceneGlow.value_or(true); }
-inline bool EnhancedBloom() { return Get().enhancedBloom.value_or(false); }
+inline bool EnhancedBloom() { return Get().enhancedBloom.value_or(true); }
+inline uint32_t PostFxMode() { return Get().postFxMode.value_or(0); }
+inline float PostFxIntensity() { return Get().postFxIntensity.value_or(65.f); }
+inline bool PostFxCurvature() { return Get().postFxCurvature.value_or(false); }
+inline bool PostFxVignette() { return Get().postFxVignette.value_or(false); }
 inline bool GenerateMips() { return Get().generateMips.value_or(false); }
 
 inline bool TextureReplacements(bool fallback = false) {

@@ -21,6 +21,7 @@ enum class ItemType : uint8_t {
   EncodePass,
   EndFrame,
   Sync,
+  IdleRender,
   Shutdown,
 };
 
@@ -105,6 +106,10 @@ void service_producer_wait() noexcept;
 // stale work that would hold the game back, so the encoder drops them (the game must never slow down
 // to make room for inserted frames).
 bool newer_frame_pending() noexcept;
+
+// True while any producer work is queued for the render worker. Idle (uncapped) presents and
+// re-renders use this to abandon optional work instead of delaying the queued game work.
+bool work_pending() noexcept;
 
 // Marks a non-worker thread as blocked on the render worker for newer_frame_pending().
 struct ProducerWaitScope {

@@ -19,7 +19,12 @@ gfx::CompiledPipeline create_pipeline(const PipelineConfig& config, const gfx::R
   ZoneScoped;
   const auto hash = xxh3_hash(layout.key, xxh3_hash(config, static_cast<HashType>(gfx::ShaderType::GX)));
   const auto create = [&](const PipelineOptions& options, const char* passName) {
-    const auto shader = build_shader(config.shaderConfig, layout, options.dstAlphaMode);
+    const bool velocityCoverage = config.blendMode == GX_BM_BLEND && config.blendFacSrc == GX_BL_SRCALPHA &&
+                                  config.blendFacDst == GX_BL_INVSRCALPHA && !(config.depthCompare && options.depthUpdate);
+    // Opaque depth-writing surfaces receive HD material relief even when the game draws them unlit.
+    const bool opaqueSurface = config.blendMode == GX_BM_NONE && config.depthCompare && options.depthUpdate &&
+                               options.colorUpdate && config.shaderConfig.lineMode == 0;
+    const auto shader = build_shader(config.shaderConfig, layout, options.dstAlphaMode, velocityCoverage, opaqueSurface);
     const auto label = fmt::format("GX Pipeline {:x} {}", hash, passName);
     return build_pipeline(config, layout, options, {}, shader, label.c_str());
   };
@@ -61,8 +66,10 @@ gfx::CompiledPipeline create_pipeline(const PipelineConfig& config, const gfx::R
 }
 
 void render(const DrawData& data, const wgpu::RenderPassEncoder& pass) {
+  // instanceCount 0: recorded but not drawn (the game's blob shadows while ray-traced shadows replace them).
+  if (data.instanceCount == 0) return;
   gfx::CompiledPipeline pipeline;
-  if (!gfx::get_pipeline(data.pipeline, pipeline)) {
+  if (!gfx::get_pipeline_cached(data.pipeline, pipeline)) {
     return;
   }
   const auto& resources = gfx::detail::resources();

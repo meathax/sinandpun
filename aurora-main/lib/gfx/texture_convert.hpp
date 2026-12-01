@@ -1,4 +1,5 @@
 #pragma once
+#include <memory>
 
 #include "texture.hpp"
 #include "../webgpu/gpu.hpp"
@@ -46,6 +47,8 @@ struct ConvertedTexture {
   uint32_t mips = 1;
   ByteBuffer data;
   bool hasArbitraryMips = false;
+  // Replacement material map (<name>_m.dds: normal XY, gloss, cavity) loaded with the colour texture.
+  std::shared_ptr<ConvertedTexture> companion;
 };
 
 // Returns converted bytes when Aurora must transform the source layout before upload.

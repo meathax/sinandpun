@@ -20,6 +20,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <span>
 #include <vector>
 
@@ -344,18 +345,22 @@ PnMtxUsage pn_mtx_usage(const uint8_t* vertices, uint16_t vtxCount, uint32_t vtx
   if (g_gxState.vtxDesc[GX_VA_PNMTXIDX] != GX_DIRECT) {
     return {.mask = static_cast<uint16_t>(1u << std::min<uint32_t>(g_gxState.currentPnMtx, MaxPnMtx - 1))};
   }
-  Hasher topology;
-  topology.update(vtxCount);
+  // Gathered and hashed in one call: the same bytes a streaming hasher saw (vtxCount, then one
+  // row byte per vertex), so the same XXH3 value, without a streaming update per vertex.
+  thread_local std::vector<uint8_t> stream;
+  stream.resize(sizeof(vtxCount) + vtxCount);
+  std::memcpy(stream.data(), &vtxCount, sizeof(vtxCount));
+  uint8_t* rows = stream.data() + sizeof(vtxCount);
   uint16_t mask = 0;
   for (uint16_t vertex = 0; vertex < vtxCount; ++vertex) {
     // Matrix-index attributes come first in a vertex and are one byte each.
     const uint8_t row = vertices[static_cast<size_t>(vertex) * vtxStride] & 0x3fu;
-    topology.update(row);
+    rows[vertex] = row;
     if (const uint32_t index = row / 3u; index < MaxPnMtx) {
       mask |= static_cast<uint16_t>(1u << index);
     }
   }
-  return {.mask = mask, .topologySignature = static_cast<HashType>(topology.digest())};
+  return {.mask = mask, .topologySignature = xxh3_hash_s(stream.data(), stream.size())};
 }
 
 // Mesh identity: vertex data without the matrix-index bytes, which only select palette slots,
@@ -372,9 +377,16 @@ HashType draw_geometry_signature(const uint8_t* vertices, uint16_t vtxCount, uin
   if (matrixPrefix == 0) {
     hasher.update(vertices, static_cast<size_t>(vtxCount) * vtxStride);
   } else {
-    for (uint16_t vertex = 0; vertex < vtxCount; ++vertex) {
-      hasher.update(vertices + static_cast<size_t>(vertex) * vtxStride + matrixPrefix, vtxStride - matrixPrefix);
+    // Strip the matrix bytes into one buffer and hash it with a single update (same byte stream,
+    // same digest) instead of one streaming update per vertex.
+    thread_local std::vector<uint8_t> stripped;
+    const size_t slice = vtxStride - matrixPrefix;
+    stripped.resize(static_cast<size_t>(vtxCount) * slice);
+    uint8_t* out = stripped.data();
+    for (uint16_t vertex = 0; vertex < vtxCount; ++vertex, out += slice) {
+      std::memcpy(out, vertices + static_cast<size_t>(vertex) * vtxStride + matrixPrefix, slice);
     }
+    hasher.update(stripped.data(), stripped.size());
   }
   for (int i = GX_VA_POS; i <= GX_VA_TEX7; ++i) {
     if (g_gxState.vtxDesc[i] != GX_INDEX8 && g_gxState.vtxDesc[i] != GX_INDEX16) {
@@ -852,11 +864,21 @@ static void push_gx_draw(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, gfx::Rang
   } else if (prim == GX_POINTS) {
     instanceCount = vtxCount;
   }
-  if (aurora_ray_traced_gi_enabled() && state.projType == GX_PERSPECTIVE && state.depthCompare &&
+  reset_decoded_chunk();
+  if ((aurora_ray_traced_gi_enabled() || webgpu::scene_fx::needs_geometry()) && state.projType == GX_PERSPECTIVE && state.depthCompare &&
       state.depthUpdate && state.colorUpdate && state.blendMode == GX_BM_NONE) {
     record_ray_trace_geometry(cache.config.shaderConfig, prim, sourceVertices, vtxCount);
   }
   end_velocity_batch();
+  // Additive perspective glows (shots, lasers, explosions) become dynamic lights for Scene FX.
+  if (state.projType == GX_PERSPECTIVE && state.blendMode == GX_BM_BLEND && state.blendFacDst == GX_BL_ONE &&
+      state.colorUpdate && !gfx::is_offscreen() && webgpu::scene_fx::lights_enabled())
+    record_emissive_light(cache.config.shaderConfig, prim, sourceVertices, vtxCount);
+  // Ray-traced shadows replace the game's projected blob shadows (dark alpha decals on the ground).
+  const bool shadowDecal = webgpu::scene_fx::shadows_enabled() && state.projType == GX_PERSPECTIVE &&
+      state.blendMode == GX_BM_BLEND && state.blendFacSrc == GX_BL_SRCALPHA && state.blendFacDst == GX_BL_INVSRCALPHA &&
+      state.depthCompare && !state.depthUpdate && state.colorUpdate && !gfx::is_offscreen() &&
+      is_shadow_decal(cache.config.shaderConfig, sourceVertices, vtxCount);
   NativeSceneDraw* scene = nullptr;
   const bool wantVelocity = velocity_capture_enabled() && state.colorUpdate && !gfx::is_offscreen() &&
                             (!directParticles || state.projType == GX_ORTHOGRAPHIC);
@@ -883,7 +905,7 @@ static void push_gx_draw(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, gfx::Rang
       .immediateData = immediates,
       .vtxCount = vtxCount,
       .indexCount = numIndices,
-      .instanceCount = instanceCount,
+      .instanceCount = shadowDecal ? 0u : instanceCount,
       .dstAlpha = state.dstAlpha,
   });
 }
@@ -974,7 +996,8 @@ static void draw_prim(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, ByteReader& 
     } else {
       lastDraw->idxRange.size += idxRange.size;
     }
-    if (aurora_ray_traced_gi_enabled() && g_gxState.projType == GX_PERSPECTIVE && g_gxState.depthCompare &&
+    reset_decoded_chunk();
+    if ((aurora_ray_traced_gi_enabled() || webgpu::scene_fx::needs_geometry()) && g_gxState.projType == GX_PERSPECTIVE && g_gxState.depthCompare &&
         g_gxState.depthUpdate && g_gxState.colorUpdate && g_gxState.blendMode == GX_BM_NONE) {
       record_ray_trace_geometry(sDrawCache.config.shaderConfig, prim, vertexData.data(), vtxCount);
     }

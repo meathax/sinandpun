@@ -889,10 +889,10 @@ void RuntimeAuroraLogCallback(AuroraLogLevel level, const char* module,
 }
 
 const TranslatedFunctionInfo* ResolveEntry() {
-    const auto* entry = TranslatedFunctionRegistry::FindByAddressPtr(kDefaultEntryAddress);
+    const auto* entry = TranslatedFunctionRegistry::FindByAddressPtr(DefaultEntryAddress());
     if (!entry) {
         std::ostringstream oss;
-        oss << "No translated function registered at address 0x" << std::hex << kDefaultEntryAddress;
+        oss << "No translated function registered at address 0x" << std::hex << DefaultEntryAddress();
         throw std::runtime_error(oss.str());
     }
     return entry;
@@ -1346,6 +1346,23 @@ static void TerminateHandler() {
 namespace {
 
 constexpr const char* kPreparedMarkerFile = "prepared.txt";
+// Bump when what --prepare writes changes. RecompLauncher runs the setup step again on every release,
+// so an unchanged build from the same copy finishes at once ("Already built").
+constexpr int kPrepareBuildVersion = 4;
+std::string g_prepareSource;  // identity of the copy being prepared; third line of the marker
+
+std::string PrepareSourceIdentity(const std::filesystem::path& path) {
+    std::error_code ec;
+    std::filesystem::path probe = path;
+    if (std::filesystem::is_directory(path, ec)) probe = path / "sys" / "main.dol";
+    const auto size = std::filesystem::file_size(probe, ec);
+    if (ec) return {};
+    const auto stamp = std::filesystem::last_write_time(probe, ec);
+    if (ec) return {};
+    return "build " + std::to_string(kPrepareBuildVersion) + " size " + std::to_string(size) + " time " +
+           std::to_string(static_cast<long long>(stamp.time_since_epoch().count())) + " source " +
+           RuntimeConfigFile::PathToUtf8(path.lexically_normal());
+}
 
 std::filesystem::path ManagedGameDirectory() {
     return RuntimeConfigFile::ApplicationDataDirectory() / "Game";
@@ -1353,21 +1370,18 @@ std::filesystem::path ManagedGameDirectory() {
 
 bool ValidateExtractedGameFolder(const std::filesystem::path& root, std::string& error) {
     if (!DiscImport::IsGameDirectoryComplete(root)) {
-        error = "The selected folder is not an extracted R2VE01 game: expected files/ and "
+        error = "The selected folder is not an extracted game: expected files/ and "
                 "sys/{boot.bin,fst.bin,main.dol}.";
         return false;
     }
-    std::array<char, 6> gameId{};
-    if (std::ifstream boot(root / "sys" / "boot.bin", std::ios::binary);
-        !boot.read(gameId.data(), static_cast<std::streamsize>(gameId.size())) ||
-        std::string(gameId.data(), gameId.size()) != DiscImport::kGameId) {
-        error = "The selected extracted folder is not Sin & Punishment: Star Successor, "
-                "NTSC-U (R2VE01).";
+    const std::string gameId = RuntimeConfigFile::DiscGameId(root);
+    if (gameId != DiscImport::kGameId) {
+        error = DiscImport::UnsupportedGameMessage(gameId);
         return false;
     }
     if (!RuntimeConfigFile::IsThisGamesDiscRoot(root)) {
         error = "The selected folder is the disc's UPDATE partition, not the game (DATA) partition: "
-                "files/gs2.sel is missing. Select the DATA folder of the extracted disc.";
+                "the stage-module export list is missing. Select the DATA folder of the extracted disc.";
         return false;
     }
     return true;
@@ -1385,11 +1399,24 @@ bool WritePreparedConfiguration(const std::filesystem::path& dvdRoot, std::strin
 
     const auto marker = RuntimeConfigFile::ApplicationDataDirectory() / kPreparedMarkerFile;
     std::ofstream output(marker, std::ios::trunc);
-    output << "R2VE01\n" << RuntimeConfigFile::PathToUtf8(dvdRoot) << '\n';
+    output << RuntimeConfigFile::DiscGameId(dvdRoot) << '\n'
+           << RuntimeConfigFile::PathToUtf8(dvdRoot) << '\n'
+           << g_prepareSource << '\n';
     output.close();
     if (!output) {
         error = "Could not write the setup marker " + RuntimeConfigFile::PathToUtf8(marker);
         return false;
+    }
+    return true;
+}
+
+// The prelinked stage modules (written by disc import or folder setup).
+bool StageModulesPrepared() {
+    std::error_code ec;
+    for (int index = 0; index < DiscImport::kModuleCount; ++index) {
+        char name[16];
+        std::snprintf(name, sizeof name, "stg%02d.bin", index);
+        if (!std::filesystem::is_regular_file(ManagedGameDirectory() / "modules" / name, ec)) return false;
     }
     return true;
 }
@@ -1405,6 +1432,11 @@ bool ConfigureGamePathForLaunch(const std::filesystem::path& gamePath) {
         if (!ValidateExtractedGameFolder(absoluteGamePath, error)) {
             throw std::invalid_argument(error);
         }
+        if (!g_headless && !StageModulesPrepared()) {
+            // A folder that was never prepared: build its stage modules on the first-run screen.
+            first_run_launcher::SetInitialImage(absoluteGamePath.lexically_normal());
+            return true;
+        }
         RuntimeConfigFile::Mutable().dvdRoot =
             RuntimeConfigFile::PathToUtf8(absoluteGamePath.lexically_normal());
         return true;
@@ -1414,6 +1446,12 @@ bool ConfigureGamePathForLaunch(const std::filesystem::path& gamePath) {
                                     RuntimeConfigFile::PathToUtf8(absoluteGamePath));
     }
     const auto preparedGame = ManagedGameDirectory();
+    if (!DiscImport::IsGameDirectoryComplete(preparedGame) && !g_headless) {
+        // A disc that was never prepared (or whose managed copy was removed): import it
+        // on the first-run screen (the same path as dropping the file there).
+        first_run_launcher::SetInitialImage(absoluteGamePath);
+        return true;
+    }
     if (!DiscImport::IsGameDirectoryComplete(preparedGame)) {
         throw std::runtime_error(
             "This disc has not been prepared yet. Run sinandpun.exe --prepare "
@@ -1432,14 +1470,18 @@ bool PrepareExtractedFolder(const std::filesystem::path& absoluteGamePath, std::
     // cannot provide prelinked images from somebody else's copy of the game.
     const auto modules = ManagedGameDirectory() / "modules";
     try {
-        const auto sel = ReadModuleFile(absoluteGamePath / "files" / "gs2.sel");
+        const std::string gameId = RuntimeConfigFile::DiscGameId(absoluteGamePath);
+        const auto* version = DiscImport::FindGameVersion(gameId);
+        if (!version) throw std::runtime_error("unsupported extracted game id " + gameId);
+        const auto sel = ReadModuleFile(absoluteGamePath / "files" / version->moduleExportFile);
+        const auto mainDol = ReadModuleFile(absoluteGamePath / "sys" / "main.dol");
         std::array<std::vector<uint8_t>, DiscImport::kModuleCount> images;
         for (int index = 0; index < DiscImport::kModuleCount; ++index) {
             char name[16];
             std::snprintf(name, sizeof name, "stg%02d", index);
             if (!DiscImport::BuildModuleImage(
                     ReadModuleFile(absoluteGamePath / "files" / (std::string(name) + ".rso")),
-                    sel, DiscImport::kModuleBase, images[index], error)) {
+                    sel, mainDol, DiscImport::kModuleBase, images[index], error)) {
                 throw std::runtime_error(std::string(name) + ": " + error);
             }
             std::cout << "progress " << (0.8 + 0.02 * index) << " Preparing " << name << std::endl;
@@ -1477,6 +1519,23 @@ int PrepareForRecompLauncher(const RecompLauncher::Arguments& args) {
     }
 
     std::string error;
+    const auto marker = RuntimeConfigFile::ApplicationDataDirectory() / kPreparedMarkerFile;
+    g_prepareSource = PrepareSourceIdentity(absoluteGamePath);
+    if (!g_prepareSource.empty() && StageModulesPrepared()) {
+        std::ifstream previous(marker);
+        std::string gameId, dvdRoot, source;
+        std::getline(previous, gameId);
+        std::getline(previous, dvdRoot);
+        std::getline(previous, source);
+        if (previous && DiscImport::FindGameVersion(gameId) && source == g_prepareSource &&
+            DiscImport::IsGameDirectoryComplete(RuntimeConfigFile::PathFromUtf8(dvdRoot))) {
+            std::cout << "progress 1 Already built\n";
+            return EXIT_SUCCESS;
+        }
+    }
+    // Removed before any work so a build cut short never looks finished.
+    std::filesystem::remove(marker, ec);
+
     if (std::filesystem::is_directory(absoluteGamePath, ec)) {
         // Dolphin extracts the game into <folder>/DATA beside UPDATE.
         auto gameFolder = absoluteGamePath;
@@ -1492,7 +1551,7 @@ int PrepareForRecompLauncher(const RecompLauncher::Arguments& args) {
 
     if (!std::filesystem::is_regular_file(absoluteGamePath, ec) ||
         !DiscImport::IsSupportedDiscExtension(absoluteGamePath)) {
-        std::cerr << "[prepare] Select a supported R2VE01 .iso, .wbfs, .rvz, .wia, .chd, .ciso, .gcz, .gcm, .bin or .cue disc, "
+        std::cerr << "[prepare] Select a supported R2VE01 .iso (incl. NKit), .wbfs, .rvz, .wia, .chd, .ciso, .gcz, .wdf, .gcm, .bin or .cue disc, "
                      "or an extracted folder containing sys/ and files/.\n";
         return EXIT_FAILURE;
     }
@@ -1535,7 +1594,7 @@ int PrepareForRecompLauncher(const RecompLauncher::Arguments& args) {
         std::cerr << "[prepare] " << error << '\n';
         return EXIT_FAILURE;
     }
-    std::cout << "progress 1 Prepared R2VE01 (" << summary.files << " files, "
+    std::cout << "progress 1 Prepared " << summary.gameId << " (" << summary.files << " files, "
               << summary.modules << " stage modules)\n";
     return EXIT_SUCCESS;
 }

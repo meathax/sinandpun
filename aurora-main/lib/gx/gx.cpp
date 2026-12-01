@@ -53,9 +53,14 @@ extern "C" void aurora_set_water_frame(uint32_t frame) { s_waterFrame.store(fram
 static std::atomic<bool> s_stageAtmosphere{false};
 static std::atomic<AuroraAtmosphere> s_atmosphereType{AURORA_ATMOSPHERE_ORIGINAL};
 extern "C" void aurora_set_atmosphere_type(AuroraAtmosphere type) { s_atmosphereType.store(type, std::memory_order_relaxed); }
+namespace aurora::gx {
+AuroraAtmosphere atmosphere_type() noexcept { return s_atmosphereType.load(std::memory_order_relaxed); }
+}
 extern "C" void aurora_set_stage_atmosphere(bool enabled) { s_stageAtmosphere.store(enabled, std::memory_order_relaxed); }
 static std::atomic<bool> s_pixelLighting{false};
 extern "C" void aurora_set_pixel_lighting(bool enabled) { s_pixelLighting.store(enabled); }
+static std::atomic<bool> s_materialMaps{false};
+extern "C" void aurora_set_material_maps(bool enabled) { s_materialMaps.store(enabled); }
 // Edge-reconstructed sampling for orthographic (HUD, text, reticle) draws; see hud_sample in shader.cpp.
 static std::atomic<bool> s_sharpHud{false};
 extern "C" void aurora_set_sharp_hud(bool enabled) { s_sharpHud.store(enabled, std::memory_order_relaxed); }
@@ -75,6 +80,10 @@ namespace {
 wgpu::Sampler sEmptySampler;
 wgpu::Texture sEmptyTexture;
 wgpu::TextureView sEmptyTextureView;
+// Binding MaterialBinding: HD material map of the draw's first sampled texture (flat when none).
+constexpr u32 MaterialBinding = MaxTextures * 2;
+wgpu::Texture sFlatMaterial;
+wgpu::TextureView sFlatMaterialView;
 wgpu::BindGroupLayout sTextureBindGroupLayout;
 wgpu::PipelineLayout sPipelineLayout;
 
@@ -594,7 +603,9 @@ wgpu::RenderPipeline build_pipeline(const PipelineConfig& config, const gfx::Ren
     if (layout.colorAttachments[i].semantic == gfx::ColorAttachmentSemantic::Velocity && options.colorUpdate &&
         (writesDepth || config.blendMode == GX_BM_NONE || alphaComposite)) {
       colorTargets[i].writeMask = wgpu::ColorWriteMask::All;
-      if (alphaComposite && !writesDepth) colorTargets[i].blend = &velocityBlend;
+      // Velocity alpha is the write weight: 1 replaces, 0 (screen-space draws) keeps the scene motion beneath,
+      // alpha-composited layers blend by coverage. See build_shader_source.
+      colorTargets[i].blend = &velocityBlend;
     }
   }
   colorTargets[gfx::SceneColorAttachmentIndex].blend = &blendState;
@@ -803,9 +814,15 @@ GXBindGroups build_bind_groups(const ShaderInfo& info) noexcept {
   }
 
   // Using C WGPU types instead of C++ wrappers to avoid destructor overhead
-  std::array<WGPUBindGroupEntry, MaxTextures * 2> textureEntries{};
+  std::array<WGPUBindGroupEntry, MaxTextures * 2 + 1> textureEntries{};
+  WGPUTextureView material = sFlatMaterialView.Get();
+  // The shader samples the material map with the UVs of the first sampled texture only (build_shader_source),
+  // so a map belonging to a later slot (behind a lightmap or detail layer) must not be bound here.
+  bool materialSlotSeen = false;
   for (u32 i = 0; i < MaxTextures; ++i) {
     const auto& tex = g_gxState.textures[i];
+    const bool materialSlot = info.sampledTextures[i] && !materialSlotSeen;
+    materialSlotSeen |= info.sampledTextures[i];
     WGPUBindGroupEntry& textureEntry = textureEntries[i * 2];
     WGPUBindGroupEntry& samplerEntry = textureEntries[i * 2 + 1];
     textureEntry.binding = i * 2;
@@ -813,11 +830,15 @@ GXBindGroups build_bind_groups(const ShaderInfo& info) noexcept {
     if (tex && (info.sampledTextures[i] || info.sampledIndTextures[i])) {
       textureEntry.textureView = tex.ref->sampleTextureView.Get();
       samplerEntry.sampler = gfx::sampler_ref(tex.get_descriptor()).Get();
+      if (materialSlot && tex.ref->materialMap && s_materialMaps.load(std::memory_order_relaxed))
+        material = tex.ref->materialMap->sampleTextureView.Get();
     } else {
       textureEntry.textureView = sEmptyTextureView.Get();
       samplerEntry.sampler = sEmptySampler.Get();
     }
   }
+  textureEntries[MaterialBinding].binding = MaterialBinding;
+  textureEntries[MaterialBinding].textureView = material;
   const WGPUBindGroupDescriptor textureBindGroupDescriptor{
       .label = {"GX Texture Bind Group", WGPU_STRLEN},
       .layout = sTextureBindGroupLayout.Get(),
@@ -831,7 +852,12 @@ GXBindGroups build_bind_groups(const ShaderInfo& info) noexcept {
 
 void initialize() noexcept {
   {
-    std::array<wgpu::BindGroupLayoutEntry, MaxTextures * 2> textureEntries;
+    std::array<wgpu::BindGroupLayoutEntry, MaxTextures * 2 + 1> textureEntries;
+    textureEntries[MaterialBinding] = {
+        .binding = MaterialBinding,
+        .visibility = wgpu::ShaderStage::Fragment,
+        .texture = {.sampleType = wgpu::TextureSampleType::Float, .viewDimension = wgpu::TextureViewDimension::e2D},
+    };
     for (u32 i = 0; i < MaxTextures; ++i) {
       textureEntries[i * 2] = {
           .binding = i * 2,
@@ -870,7 +896,24 @@ void initialize() noexcept {
     sEmptyTextureView = sEmptyTexture.CreateView();
   }
   {
-    std::array<wgpu::BindGroupEntry, MaxTextures * 2> entries;
+    constexpr wgpu::TextureDescriptor descriptor{
+        .label = "Flat material map",
+        .usage = wgpu::TextureUsage::TextureBinding | wgpu::TextureUsage::CopyDst,
+        .size = {1, 1},
+        .format = wgpu::TextureFormat::RGBA8Unorm,
+    };
+    sFlatMaterial = g_device.CreateTexture(&descriptor);
+    sFlatMaterialView = sFlatMaterial.CreateView();
+    // Flat normal, default gloss 0.375 (matches the original highlight lobe), no cavity.
+    const uint8_t texel[4]{128, 128, 96, 255};
+    const wgpu::TexelCopyTextureInfo dst{.texture = sFlatMaterial};
+    const wgpu::TexelCopyBufferLayout layout{.bytesPerRow = 4, .rowsPerImage = 1};
+    const wgpu::Extent3D size{1, 1, 1};
+    webgpu::g_queue.WriteTexture(&dst, texel, sizeof(texel), &layout, &size);
+  }
+  {
+    std::array<wgpu::BindGroupEntry, MaxTextures * 2 + 1> entries;
+    entries[MaterialBinding] = {.binding = MaterialBinding, .textureView = sFlatMaterialView};
     for (u32 i = 0; i < MaxTextures; ++i) {
       entries[i * 2] = {
           .binding = i * 2,

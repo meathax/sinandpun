@@ -6,6 +6,8 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <array>
+#include <atomic>
 #include <mutex>
 
 #include <absl/container/flat_hash_map.h>
@@ -46,6 +48,7 @@ absl::flat_hash_map<BindGroupRef, CachedBindGroup> g_cachedBindGroups;
 absl::flat_hash_map<SamplerRef, wgpu::Sampler> g_cachedSamplers;
 std::mutex g_bindGroupCacheMutex;
 std::mutex g_samplerCacheMutex;
+std::atomic_uint32_t g_bindGroupCacheGeneration{1};
 
 } // namespace
 
@@ -54,6 +57,7 @@ namespace detail {
 void clear_bind_group_cache() {
   std::lock_guard lock{g_bindGroupCacheMutex};
   g_cachedBindGroups.clear();
+  g_bindGroupCacheGeneration.fetch_add(1, std::memory_order_acq_rel);
 }
 
 void expire_cached_bind_groups() {
@@ -98,9 +102,46 @@ BindGroupRef bind_group_ref(const WGPUBindGroupDescriptor& descriptor) {
 }
 
 wgpu::BindGroup find_bind_group(BindGroupRef id) {
+  // Draws repeat the same material bind group across many consecutive commands, and both the
+  // producer and the render worker look them up. A thread-local front cache keeps the hot path
+  // off the shared cache mutex. Entries hold a reference, so eviction by the shared cache cannot
+  // invalidate them; the generation bump on clear() covers device/cache resets.
+  struct Entry {
+    uint32_t generation = 0;
+    BindGroupRef id = 0;
+    wgpu::BindGroup group;
+  };
+  static constexpr size_t CacheSize = 16;
+  static thread_local std::array<Entry, CacheSize> cache{};
+
+  const uint32_t generation = g_bindGroupCacheGeneration.load(std::memory_order_acquire);
+  Entry& entry = cache[static_cast<size_t>(id) & (CacheSize - 1)];
+  if (entry.generation == generation && entry.id == id && entry.group) {
+    return entry.group;
+  }
+
   std::lock_guard lock{g_bindGroupCacheMutex};
   const auto it = g_cachedBindGroups.find(id);
   CHECK(it != g_cachedBindGroups.end(), "get_bind_group: failed to locate {:x}", id);
+  entry = Entry{generation, id, it->second.bindGroup};
+  return it->second.bindGroup;
+}
+
+wgpu::BindGroup get_bind_group(const WGPUBindGroupDescriptor& descriptor) {
+  const auto id = xxh3_hash(descriptor);
+  std::lock_guard lock{g_bindGroupCacheMutex};
+  auto it = g_cachedBindGroups.find(id);
+  if (it == g_cachedBindGroups.end()) {
+    it = g_cachedBindGroups
+             .emplace(id, CachedBindGroup{
+                              .bindGroup = wgpu::BindGroup::Acquire(
+                                  wgpuDeviceCreateBindGroup(webgpu::g_device.Get(), &descriptor)),
+                              .lastUsedFrame = current_frame(),
+                          })
+             .first;
+  } else {
+    it->second.lastUsedFrame = current_frame();
+  }
   return it->second.bindGroup;
 }
 

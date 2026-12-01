@@ -1,4 +1,6 @@
 #pragma once
+#include <array>
+#include <memory>
 #include <bit>
 #include <dolphin/gx.h>
 
@@ -44,6 +46,12 @@ struct TextureRef {
   u32 gxFormat;
   bool hasArbitraryMips = false;
   bool isReplacement = false;
+  // Alpha-weighted mean colour of mip 0 (rgb) and mean alpha, when the upload format allows it cheaply.
+  // Scene FX tints the light of additive glow draws with it.
+  std::array<float, 4> averageColor{1.f, 1.f, 1.f, 1.f};
+  bool hasAverageColor = false;
+  // HD material map (normal XY, gloss, cavity) for replacement textures that ship one.
+  std::shared_ptr<TextureRef> materialMap;
 
   TextureRef(wgpu::Texture texture, wgpu::TextureView sampleTextureView, wgpu::TextureView attachmentTextureView,
              wgpu::Extent3D size, wgpu::TextureFormat format, uint32_t mipCount, u32 gxFormat)

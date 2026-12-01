@@ -14,6 +14,7 @@
 #include "../webgpu/gpu.hpp"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -96,6 +97,7 @@ static std::atomic_bool g_pipelineThreadEnd = false;
 static std::condition_variable g_pipelineQueueCv;
 static std::condition_variable g_pipelineReadyCv;
 static absl::flat_hash_map<PipelineRef, CompiledPipeline> g_pipelines;
+static std::atomic_uint32_t g_pipelineCacheGeneration{1};
 static absl::flat_hash_set<PipelineRef> g_requiredPipelines;
 static absl::flat_hash_map<HashType, KnownPipeline> g_knownPipelines;
 static std::optional<uint64_t> g_pipelineLayoutKey;
@@ -1200,6 +1202,7 @@ void rebuild_pipeline_cache() {
 }
 
 void initialize_pipeline_cache() {
+  g_pipelineCacheGeneration.fetch_add(1, std::memory_order_acq_rel);
   g_pipelineCacheBroken = false;
   g_pipelineCacheWriterStop = false;
   g_pipelineThreadEnd = false;
@@ -1262,6 +1265,7 @@ void shutdown_pipeline_cache() {
   g_pipelineQueue.clear();
   g_backgroundPipelineQueue.clear();
   g_pendingPipelines.clear();
+  g_pipelineCacheGeneration.fetch_add(1, std::memory_order_acq_rel);
 
   queuedPipelines = 0;
   createdPipelines = 0;
@@ -1341,6 +1345,30 @@ bool get_pipeline(PipelineRef ref, CompiledPipeline& pipeline) {
     return false;
   }
   pipeline = it->second;
+  return true;
+}
+
+bool get_pipeline_cached(PipelineRef ref, CompiledPipeline& pipeline) {
+  struct Entry {
+    PipelineRef ref = 0;
+    uint32_t generation = 0;
+    wgpu::RenderPipeline main;
+    wgpu::RenderPipeline prepass;
+  };
+  static constexpr size_t CacheSize = 16;
+  static thread_local std::array<Entry, CacheSize> cache{};
+
+  const uint32_t generation = g_pipelineCacheGeneration.load(std::memory_order_relaxed);
+  Entry& entry = cache[static_cast<size_t>(ref) & (CacheSize - 1)];
+  if (entry.generation == generation && entry.ref == ref && entry.main) {
+    pipeline.main = entry.main;
+    pipeline.prepass = entry.prepass;
+    return true;
+  }
+  if (!get_pipeline(ref, pipeline)) {
+    return false;
+  }
+  entry = Entry{ref, generation, pipeline.main, pipeline.prepass};
   return true;
 }
 

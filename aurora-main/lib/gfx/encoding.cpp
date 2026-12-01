@@ -23,6 +23,7 @@
 #include <array>
 #include <cmath>
 #include <cstdlib>
+#include <type_traits>
 #include <cstdint>
 #include <cstring>
 #include <string>
@@ -39,7 +40,8 @@ using webgpu::g_queue;
 
 namespace {
 constexpr Module Log{"aurora::gfx"};
-WGPURenderPipeline g_currentPipeline = nullptr;
+// Pipeline binding is cached per encoder; make sure two encoding threads never share that cache.
+thread_local WGPURenderPipeline t_currentPipeline = nullptr;
 TextureHandle g_hudSceneCopy;
 
 void apply_viewport(const wgpu::RenderPassEncoder& pass, const Viewport& vp, bool suppressDlssJitter) {
@@ -126,7 +128,7 @@ void execute_encoder_task(wgpu::CommandEncoder& cmd, FramePacket& frame, const E
 
 void render_pass(const wgpu::RenderPassEncoder& pass, FramePacket& frame, RenderPass& passInfo) {
   ZoneScoped;
-  g_currentPipeline = nullptr;
+  t_currentPipeline = nullptr;
   const RequireReadyPipelinesScope requireReady{passInfo.requireReadyPipelines};
 #ifdef AURORA_GFX_DEBUG_GROUPS
   std::vector<std::string> lastDebugGroupStack;
@@ -180,7 +182,7 @@ void render_pass(const wgpu::RenderPassEncoder& pass, FramePacket& frame, Render
     } break;
     case CommandType::CustomDraw: {
       render_custom_draw(cmd.data.customDraw, pass, passInfo);
-      g_currentPipeline = nullptr;
+      t_currentPipeline = nullptr;
       pass.SetBindGroup(0, resources().staticBindGroup);
       pass.SetBindGroup(2, gx::g_emptyTextureBindGroup);
       if (hasViewport) {
@@ -279,7 +281,16 @@ void render(wgpu::CommandEncoder& cmd, FramePacket& frame, RenderPass& passInfo,
     const webgpu::TextureWithSampler scene{.texture = passInfo.copySourceTexture, .view = passInfo.copySourceView,
       .size = size, .format = attachment.format, .sampler = webgpu::present_source().sampler};
     const webgpu::Viewport full{0,0,float(size.width),float(size.height),0,1};
-    const bool rayTraced = !passInfo.giNodes.empty();
+    if (passInfo.giBvhJob) {
+      // Join the background BVH build (see RenderPass::giBvhJob); only the render worker reaches here.
+      auto& pending = const_cast<std::remove_cvref_t<decltype(passInfo)>&>(passInfo);
+      webgpu::rtgi::wait_bvh_job(*pending.giBvhJob);
+      pending.giTriangles.swap(pending.giBvhJob->triangles);
+      pending.giNodes.swap(pending.giBvhJob->nodes);
+      pending.giBvhJob.reset();
+    }
+    // The BVH is also built for Scene FX (shadows, AO, volumetrics); RTGI runs only when enabled.
+    const bool rayTraced = !passInfo.giNodes.empty() && passInfo.applyRayTracedGi;
     // Replays (interpolation slots and uncapped idle re-renders) are encoded and
     // submitted while the next native frame may already have queued its GI
     // writes. They composite the irradiance the native frame produced and never
@@ -329,6 +340,11 @@ void render(wgpu::CommandEncoder& cmd, FramePacket& frame, RenderPass& passInfo,
     if (passInfo.applyAmbientOcclusion) {
       lit = webgpu::resample_present_source(cmd, full, lit, SAMPLER_BILINEAR, false, depth,
                                             webgpu::BouncePass::None, {}, {}, {}, {}, false, replay);
+    }
+    if (passInfo.applySceneFx) {
+      lit = webgpu::scene_fx::apply(cmd, lit, depth, passInfo.giProjection, passInfo.giScreenCenter,
+                                    passInfo.giTriangles, passInfo.giNodes, rayTraced && !replay, passInfo.sceneFx,
+                                    replay);
     }
     if (passInfo.msaaSamples == 1 && lit.texture.Get() != scene.texture.Get()) {
       const wgpu::TexelCopyTextureInfo src{.texture=lit.texture}, dst{.texture=scene.texture};
@@ -619,7 +635,7 @@ void encode_replay_op(wgpu::CommandEncoder& cmd, FramePacket& frame, const Frame
 
 void encode_op(wgpu::CommandEncoder& cmd, FramePacket& frame, const FrameOp& op) {
   copy_staging_to_high_water(cmd, frame, op);
-  if (gx::native_scene_enabled()) {
+  if (gx::native_scene_capturing()) {
     if (op.renderPass && op.renderPass->resolveTarget)
       capture_scene_texture_before(cmd,frame,op.renderPass->resolveTarget->texture);
     if (op.textureCopy) capture_scene_texture_before(cmd,frame,op.textureCopy->dst.texture);
@@ -651,11 +667,11 @@ void encode_op(wgpu::CommandEncoder& cmd, FramePacket& frame, const FrameOp& op)
 } // namespace detail
 
 void bind_pipeline(const wgpu::RenderPipeline& pipeline, const wgpu::RenderPassEncoder& pass) {
-  if (pipeline.Get() == g_currentPipeline) {
+  if (pipeline.Get() == t_currentPipeline) {
     return;
   }
   pass.SetPipeline(pipeline);
-  g_currentPipeline = pipeline.Get();
+  t_currentPipeline = pipeline.Get();
 }
 
 bool presentation_hud_ready(const PixelPerfectGuiPresent& hud) {
@@ -727,7 +743,7 @@ void render_presentation_hud(const wgpu::CommandEncoder& encoder, const PixelPer
       .timestampWrites = webgpu::gpu_prof::pass_writes("GX HUD presentation"),
   };
   const auto pass = encoder.BeginRenderPass(&desc);
-  g_currentPipeline = nullptr;
+  t_currentPipeline = nullptr;
   pass.SetBindGroup(0, detail::resources().staticBindGroup);
   pass.SetBindGroup(2, gx::g_emptyTextureBindGroup);
   for (const auto& command : hud.pass->commands) {
@@ -767,7 +783,7 @@ void render_presentation_hud(const wgpu::CommandEncoder& encoder, const PixelPer
 
 bool bind_pipeline(PipelineRef ref, const wgpu::RenderPassEncoder& pass) {
   CompiledPipeline pipeline;
-  if (!get_pipeline(ref, pipeline)) {
+  if (!get_pipeline_cached(ref, pipeline)) {
     return false;
   }
   AURORA_ASSERT(!pipeline.prepass, "Prepass pipelines require individual binding");

@@ -16,6 +16,7 @@
 #include "input_bindings.h"
 #include "runtime_config.h"
 #include "runtime_log.h"
+#include "sin_cheats.h"
 #include "system_settings.h"
 #include "wiimote_host.h"
 #include "wiimote/trailer_bot.h"
@@ -54,6 +55,7 @@
 #include <dolphin/pad.h>
 
 extern "C" void PAD_HLE_SetRumbleEnabled(bool enabled);
+extern "C" void SinAudio_SyncVoiceLanguage(uint8_t language) noexcept;
 #include <dolphin/vi.h>
 #include <aurora/aurora.h>
 #include <aurora/texture.hpp>
@@ -99,6 +101,7 @@ int g_audioVolumePercent = static_cast<int>(std::lround(RuntimeConfigFile::Audio
 bool g_audioMuted = RuntimeConfigFile::AudioMuted(false);
 int32_t g_muteHotkey = RuntimeConfigFile::MuteHotkey(SDL_SCANCODE_BACKSLASH);
 bool g_audioMixWorker = RuntimeConfigFile::AudioMixWorkerEnabled(true);
+int g_voiceLanguage = RuntimeConfigFile::VoiceLanguage(1);
 // Presentation rate choices. The game itself always runs at 60 Hz; these only change how many frames
 // are shown per game frame (see aurora_set_frame_rate).
 struct FrameRateItem {
@@ -313,10 +316,19 @@ bool g_surfaceHighlights = RuntimeConfigFile::SurfaceHighlights();
 bool g_probeMaterials = RuntimeConfigFile::ProbeMaterials();
 bool g_combatLight = RuntimeConfigFile::CombatLight();
 bool g_contactShadow = RuntimeConfigFile::ContactShadow();
+bool g_rtShadows = RuntimeConfigFile::RtShadows();
+bool g_materialMaps = RuntimeConfigFile::MaterialMaps();
+bool g_rtAmbientOcclusion = RuntimeConfigFile::RtAmbientOcclusion();
+bool g_dynamicLights = RuntimeConfigFile::DynamicLights();
+bool g_volumetricLighting = RuntimeConfigFile::VolumetricLighting();
 bool g_stageAtmosphere = RuntimeConfigFile::StageAtmosphere();
 bool g_pixelLighting = RuntimeConfigFile::PixelLighting();
 std::atomic<bool> g_sceneGlow{RuntimeConfigFile::SceneGlow()};
 bool g_enhancedBloom = RuntimeConfigFile::EnhancedBloom();
+int g_postFxMode = static_cast<int>(RuntimeConfigFile::PostFxMode());
+float g_postFxIntensity = RuntimeConfigFile::PostFxIntensity();
+bool g_postFxCurvature = RuntimeConfigFile::PostFxCurvature();
+bool g_postFxVignette = RuntimeConfigFile::PostFxVignette();
 bool g_hdHud = RuntimeConfigFile::HdHud();
 bool g_hdWorld = RuntimeConfigFile::HdWorld();
 // Built-in HD HUD pack (hd_hud/ next to the exe), registered below user texture packs.
@@ -377,11 +389,20 @@ void ApplyUpscaler() {
     aurora_set_probe_materials(g_enhancementsEnabled && g_probeMaterials);
     aurora_set_combat_light(g_enhancementsEnabled && g_combatLight);
     aurora_set_contact_shadow(g_enhancementsEnabled && g_contactShadow);
+    aurora_set_rt_shadows(g_enhancementsEnabled && g_rtShadows);
+    aurora_set_material_maps(g_enhancementsEnabled && g_materialMaps);
+    aurora_set_rt_ambient_occlusion(g_enhancementsEnabled && g_rtAmbientOcclusion);
+    aurora_set_dynamic_lights(g_enhancementsEnabled && g_dynamicLights);
+    aurora_set_volumetric_lighting(g_enhancementsEnabled && g_volumetricLighting);
     aurora_set_stage_atmosphere(g_enhancementsEnabled && g_stageAtmosphere);
-    aurora_set_pixel_lighting(g_enhancementsEnabled && g_pixelLighting);
+    // HD material maps act through per-pixel lighting.
+    aurora_set_pixel_lighting(g_enhancementsEnabled && (g_pixelLighting || g_materialMaps));
     ApplyHdHud(g_hdHud);
     ApplyHdWorld(g_hdWorld);
     aurora_set_enhanced_bloom(g_sceneGlow.load(std::memory_order_relaxed) && g_enhancementsEnabled && g_enhancedBloom);
+    // Screen style sits under the Enhancements master switch like every other live row on that page.
+    aurora_set_post_fx(g_enhancementsEnabled ? static_cast<uint32_t>(g_postFxMode) : 0u, g_postFxIntensity / 100.0f,
+                       g_postFxCurvature, g_postFxVignette);
     const bool fsr = g_enhancementsEnabled && (g_upscaler == kUpscalerFsr1 || g_upscaler == kUpscalerTemporal);
     const bool dlss = g_enhancementsEnabled && g_upscaler == kUpscalerDlss;
     float factor = fsr ? RuntimeConfigFile::kFsrQualities[static_cast<size_t>(g_fsrQuality)].factor : 1.0f;
@@ -490,10 +511,19 @@ struct GraphicsState {
     bool probeMaterials = g_probeMaterials;
     bool combatLight = g_combatLight;
     bool contactShadow = g_contactShadow;
+    bool rtShadows = g_rtShadows;
+    bool materialMaps = g_materialMaps;
+    bool rtAmbientOcclusion = g_rtAmbientOcclusion;
+    bool dynamicLights = g_dynamicLights;
+    bool volumetricLighting = g_volumetricLighting;
     bool stageAtmosphere = g_stageAtmosphere;
     bool pixelLighting = g_pixelLighting;
     bool sceneGlow = g_sceneGlow.load(std::memory_order_relaxed);
     bool enhancedBloom = g_enhancedBloom;
+    int postFxMode = g_postFxMode;
+    float postFxIntensity = g_postFxIntensity;
+    bool postFxCurvature = g_postFxCurvature;
+    bool postFxVignette = g_postFxVignette;
     bool hdHud = g_hdHud;
     bool hdWorld = g_hdWorld;
     bool generateMips = RuntimeConfigFile::GenerateMips();
@@ -537,10 +567,19 @@ GraphicsState CurrentGraphicsState() {
         .probeMaterials = g_probeMaterials,
         .combatLight = g_combatLight,
         .contactShadow = g_contactShadow,
+        .rtShadows = g_rtShadows,
+        .materialMaps = g_materialMaps,
+        .rtAmbientOcclusion = g_rtAmbientOcclusion,
+        .dynamicLights = g_dynamicLights,
+        .volumetricLighting = g_volumetricLighting,
         .stageAtmosphere = g_stageAtmosphere,
         .pixelLighting = g_pixelLighting,
         .sceneGlow = g_sceneGlow.load(std::memory_order_relaxed),
         .enhancedBloom = g_enhancedBloom,
+        .postFxMode = g_postFxMode,
+        .postFxIntensity = g_postFxIntensity,
+        .postFxCurvature = g_postFxCurvature,
+        .postFxVignette = g_postFxVignette,
         .hdHud = g_hdHud,
         .hdWorld = g_hdWorld,
         .generateMips = RuntimeConfigFile::GenerateMips(),
@@ -631,10 +670,19 @@ void ApplyGraphicsLive(GraphicsState next) {
     g_probeMaterials = next.probeMaterials;
     g_combatLight = next.combatLight;
     g_contactShadow = next.contactShadow;
+    g_rtShadows = next.rtShadows;
+    g_materialMaps = next.materialMaps;
+    g_rtAmbientOcclusion = next.rtAmbientOcclusion;
+    g_dynamicLights = next.dynamicLights;
+    g_volumetricLighting = next.volumetricLighting;
     g_stageAtmosphere = next.stageAtmosphere;
     g_pixelLighting = next.pixelLighting;
     g_sceneGlow.store(next.sceneGlow, std::memory_order_relaxed);
     g_enhancedBloom = next.enhancedBloom;
+    g_postFxMode = next.postFxMode;
+    g_postFxIntensity = next.postFxIntensity;
+    g_postFxCurvature = next.postFxCurvature;
+    g_postFxVignette = next.postFxVignette;
     g_hdHud = next.hdHud;
     g_hdWorld = next.hdWorld;
     g_upscaler = next.upscaler;
@@ -706,12 +754,22 @@ void PersistGraphics(const GraphicsState& state) {
     userConfig.probeMaterials = state.probeMaterials;
     userConfig.combatLight = state.combatLight;
     userConfig.contactShadow = state.contactShadow;
+    userConfig.rtShadows = state.rtShadows;
+    userConfig.materialMaps = state.materialMaps;
+    userConfig.rtAmbientOcclusion = state.rtAmbientOcclusion;
+    userConfig.dynamicLights = state.dynamicLights;
+    userConfig.volumetricLighting = state.volumetricLighting;
     userConfig.stageAtmosphere = state.stageAtmosphere;
     RuntimeConfigFile::WriteSetting("video", "projected_caustics", state.projectedCaustics ? "true" : "false");
     RuntimeConfigFile::WriteSetting("video", "surface_highlights", state.surfaceHighlights ? "true" : "false");
     RuntimeConfigFile::WriteSetting("video", "probe_materials", state.probeMaterials ? "true" : "false");
     RuntimeConfigFile::WriteSetting("video", "combat_light", state.combatLight ? "true" : "false");
     RuntimeConfigFile::WriteSetting("video", "contact_shadow", state.contactShadow ? "true" : "false");
+    RuntimeConfigFile::WriteSetting("video", "rt_shadows", state.rtShadows ? "true" : "false");
+    RuntimeConfigFile::WriteSetting("video", "material_maps", state.materialMaps ? "true" : "false");
+    RuntimeConfigFile::WriteSetting("video", "rt_ambient_occlusion", state.rtAmbientOcclusion ? "true" : "false");
+    RuntimeConfigFile::WriteSetting("video", "dynamic_lights", state.dynamicLights ? "true" : "false");
+    RuntimeConfigFile::WriteSetting("video", "volumetric_lighting", state.volumetricLighting ? "true" : "false");
     RuntimeConfigFile::WriteSetting("video", "stage_atmosphere", state.stageAtmosphere ? "true" : "false");
     userConfig.pixelLighting = state.pixelLighting;
     RuntimeConfigFile::WriteSetting("video", "per_pixel_lighting", state.pixelLighting ? "true" : "false");
@@ -720,6 +778,19 @@ void PersistGraphics(const GraphicsState& state) {
     userConfig.enhancedBloom = state.enhancedBloom;
     RuntimeConfigFile::WriteSetting("video", "enhancements_enabled", state.enhancementsEnabled ? "true" : "false");
     RuntimeConfigFile::WriteSetting("video", "enhanced_bloom", state.enhancedBloom ? "true" : "false");
+    userConfig.postFxMode = static_cast<uint32_t>(state.postFxMode);
+    userConfig.postFxIntensity = state.postFxIntensity;
+    userConfig.postFxCurvature = state.postFxCurvature;
+    userConfig.postFxVignette = state.postFxVignette;
+    {
+        static constexpr const char* kPostFxNames[] = {"off", "crt", "cinematic", "both"};
+        const int mode = std::clamp(state.postFxMode, 0, 3);
+        RuntimeConfigFile::WriteSetting("video", "post_fx", kPostFxNames[mode]);
+        RuntimeConfigFile::WriteSetting("video", "post_fx_intensity",
+                                        std::to_string(static_cast<uint32_t>(std::lround(state.postFxIntensity))));
+        RuntimeConfigFile::WriteSetting("video", "post_fx_curvature", state.postFxCurvature ? "true" : "false");
+        RuntimeConfigFile::WriteSetting("video", "post_fx_vignette", state.postFxVignette ? "true" : "false");
+    }
     userConfig.hdHud = state.hdHud;
     RuntimeConfigFile::WriteSetting("video", "hd_hud", state.hdHud ? "true" : "false");
     userConfig.hdWorld = state.hdWorld;
@@ -766,10 +837,19 @@ bool GraphicsDraftDirty() {
              g_graphicsDraft.probeMaterials == g_probeMaterials &&
              g_graphicsDraft.combatLight == g_combatLight &&
              g_graphicsDraft.contactShadow == g_contactShadow &&
+             g_graphicsDraft.rtShadows == g_rtShadows &&
+             g_graphicsDraft.materialMaps == g_materialMaps &&
+             g_graphicsDraft.rtAmbientOcclusion == g_rtAmbientOcclusion &&
+             g_graphicsDraft.dynamicLights == g_dynamicLights &&
+             g_graphicsDraft.volumetricLighting == g_volumetricLighting &&
              g_graphicsDraft.stageAtmosphere == g_stageAtmosphere &&
              g_graphicsDraft.pixelLighting == g_pixelLighting &&
              g_graphicsDraft.sceneGlow == g_sceneGlow.load(std::memory_order_relaxed) &&
              g_graphicsDraft.enhancedBloom == g_enhancedBloom &&
+             g_graphicsDraft.postFxMode == g_postFxMode &&
+             std::fabs(g_graphicsDraft.postFxIntensity - g_postFxIntensity) < 1e-4f &&
+             g_graphicsDraft.postFxCurvature == g_postFxCurvature &&
+             g_graphicsDraft.postFxVignette == g_postFxVignette &&
              g_graphicsDraft.hdHud == g_hdHud &&
              g_graphicsDraft.hdWorld == g_hdWorld &&
              g_graphicsDraft.generateMips == RuntimeConfigFile::GenerateMips() &&
@@ -778,10 +858,13 @@ bool GraphicsDraftDirty() {
 }
 
 void ApplyGraphicsDraft() {
-    const GraphicsState next = g_graphicsDraft;
+    GraphicsState next = g_graphicsDraft;
     if (!GraphicsDraftDirty()) {
         return;
     }
+    // Keep saves g_pendingGraphics: store what will actually run (6x/8x is capped to 4x above 60 FPS),
+    // not the uncapped request.
+    next.display = NormalizeDisplay(next.display);
     g_revertBase = CurrentGraphicsState();
     g_pendingGraphics = next;
     g_revertDeadline = Clock::now() + kRevertTime;
@@ -907,8 +990,8 @@ const char* KeyBindingName(int scancode) {
 }
 
 // ---- menu state ----------------------------------------------------------------------------------------
-enum Tab { kTabCoop, kTabControls, kTabAudio, kTabDisplay, kTabGraphics, kTabEnhancements, kTabSystem, kTabCount };
-constexpr std::array<const char*, kTabCount> kTabNames = {"Local Co-op", "Controls", "Audio", "Display", "Graphics", "Enhancements", "System"};
+enum Tab { kTabCoop, kTabControls, kTabAudio, kTabDisplay, kTabGraphics, kTabEnhancements, kTabCheats, kTabSystem, kTabCount };
+constexpr std::array<const char*, kTabCount> kTabNames = {"Local Co-op", "Controls", "Audio", "Display", "Graphics", "Enhancements", "Cheats", "System"};
 constexpr int kControlsPageCount = controls_menu::kPageCount + 1;  // + Wii Remote / devices
 constexpr std::array<const char*, kControlsPageCount> kControlsPageNames = {"Gamepad", "Gyro", "Buttons", "Mouse", "Wii Remote"};
 
@@ -1033,6 +1116,9 @@ void ResetDisplayPage() {
     aurora_set_resampler(SAMPLER_BILINEAR);
     g_showFps = true;
     RuntimeConfigFile::SetShowFps(true);
+    // ApplyAndPersistDisplay took its draft snapshot before the VRR, filter and overlay rows were reset;
+    // without this the page keeps showing the old values as a pending change that Apply would bring back.
+    g_graphicsDraft = CurrentGraphicsState();
 }
 
 void ResetGraphicsPage() {
@@ -1050,10 +1136,13 @@ void ResetGraphicsPage() {
     aurora_set_skip_unready_pipelines(true);
     RuntimeConfigFile::SetSkipUnreadyPipelines(true);
     auto& config = RuntimeConfigFile::Mutable();
-    config.textureDumps = false;
     config.gxWorker = true;
-    RuntimeConfigFile::WriteSetting("video", "texture_dumps", "false");
     RuntimeConfigFile::WriteSetting("video", "gx_worker", "true");
+    SystemSettings::Values sys = SystemSettings::Get();
+    sys.msaa = 1;
+    sys.anisotropy = 16;
+    SystemSettings::Set(sys);
+    SystemSettings::Save();
     // Rows shown on the Graphics page: scene glow, frame generation and Reflex.
     g_sceneGlow.store(true, std::memory_order_relaxed);
     RuntimeConfigFile::Mutable().sceneGlow = true;
@@ -1078,21 +1167,26 @@ void ResetEnhancementsPage() {
     g_globalIllumination = false;
     g_rayTracedGi = false;
     g_retainCulledGi = false;
-    g_strongBounce = true;
+    // Defaults equal the Medium enhancement preset (same values as the runtime_config.h fallbacks).
+    g_strongBounce = false;
     g_projectedCaustics = false;
-    g_surfaceHighlights = false;
+    g_surfaceHighlights = true;
     g_probeMaterials = false;
-    g_combatLight = false;
+    g_combatLight = true;
     g_contactShadow = false;
-    g_stageAtmosphere = false;
-    g_pixelLighting = false;
-    g_enhancedBloom = false;
+    g_rtShadows = false;
+    g_materialMaps = true;
+    g_rtAmbientOcclusion = false;
+    g_dynamicLights = true;
+    g_volumetricLighting = false;
+    g_stageAtmosphere = true;
+    g_pixelLighting = true;
+    g_enhancedBloom = true;
+    g_postFxMode = 0;
+    g_postFxIntensity = 65.0f;
+    g_postFxCurvature = false;
+    g_postFxVignette = false;
     ResetUpscaler();
-    SystemSettings::Values sys = SystemSettings::Get();
-    sys.msaa = 1;
-    sys.anisotropy = 16;
-    SystemSettings::Set(sys);
-    SystemSettings::Save();
     RuntimeUserConfig& userConfig = RuntimeConfigFile::Mutable();
     userConfig.enhancementsEnabled = true;
     userConfig.sharpeningEnabled = true;
@@ -1101,33 +1195,53 @@ void ResetEnhancementsPage() {
     userConfig.globalIllumination = false;
     userConfig.rayTracedGi = false;
     userConfig.retainCulledGi = false;
-    userConfig.strongBounce = true;
+    userConfig.strongBounce = false;
     RuntimeConfigFile::WriteSetting("video", "ambient_occlusion", "false");
     RuntimeConfigFile::WriteSetting("video", "global_illumination", "false");
     RuntimeConfigFile::WriteSetting("video", "ray_traced_gi", "false");
     RuntimeConfigFile::WriteSetting("video", "retain_culled_gi", "false");
-    RuntimeConfigFile::WriteSetting("video", "strong_bounce", "true");
+    RuntimeConfigFile::WriteSetting("video", "strong_bounce", "false");
     userConfig.projectedCaustics = false;
-    userConfig.surfaceHighlights = false;
+    userConfig.surfaceHighlights = true;
     userConfig.probeMaterials = false;
-    userConfig.combatLight = false;
+    userConfig.combatLight = true;
     userConfig.contactShadow = false;
-    userConfig.stageAtmosphere = false;
+    userConfig.rtShadows = false;
+    userConfig.materialMaps = true;
+    userConfig.rtAmbientOcclusion = false;
+    userConfig.dynamicLights = true;
+    userConfig.volumetricLighting = false;
+    userConfig.stageAtmosphere = true;
     RuntimeConfigFile::WriteSetting("video", "projected_caustics", "false");
-    RuntimeConfigFile::WriteSetting("video", "surface_highlights", "false");
+    RuntimeConfigFile::WriteSetting("video", "surface_highlights", "true");
     RuntimeConfigFile::WriteSetting("video", "probe_materials", "false");
-    RuntimeConfigFile::WriteSetting("video", "combat_light", "false");
+    RuntimeConfigFile::WriteSetting("video", "combat_light", "true");
     RuntimeConfigFile::WriteSetting("video", "contact_shadow", "false");
-    RuntimeConfigFile::WriteSetting("video", "stage_atmosphere", "false");
-    userConfig.pixelLighting = false;
-    RuntimeConfigFile::WriteSetting("video", "per_pixel_lighting", "false");
-    userConfig.enhancedBloom = false;
+    RuntimeConfigFile::WriteSetting("video", "rt_shadows", "false");
+    RuntimeConfigFile::WriteSetting("video", "material_maps", "true");
+    RuntimeConfigFile::WriteSetting("video", "rt_ambient_occlusion", "false");
+    RuntimeConfigFile::WriteSetting("video", "dynamic_lights", "true");
+    RuntimeConfigFile::WriteSetting("video", "volumetric_lighting", "false");
+    RuntimeConfigFile::WriteSetting("video", "stage_atmosphere", "true");
+    userConfig.pixelLighting = true;
+    RuntimeConfigFile::WriteSetting("video", "per_pixel_lighting", "true");
+    userConfig.enhancedBloom = true;
     RuntimeConfigFile::WriteSetting("video", "enhancements_enabled", "true");
-    RuntimeConfigFile::WriteSetting("video", "enhanced_bloom", "false");
+    RuntimeConfigFile::WriteSetting("video", "enhanced_bloom", "true");
+    userConfig.postFxMode = 0;
+    userConfig.postFxIntensity = 65.0f;
+    userConfig.postFxCurvature = false;
+    userConfig.postFxVignette = false;
+    RuntimeConfigFile::WriteSetting("video", "post_fx", "off");
+    RuntimeConfigFile::WriteSetting("video", "post_fx_intensity", "65");
+    RuntimeConfigFile::WriteSetting("video", "post_fx_curvature", "false");
+    RuntimeConfigFile::WriteSetting("video", "post_fx_vignette", "false");
     userConfig.generateMips = false;
     RuntimeConfigFile::WriteSetting("video", "generate_mips", "false");
     userConfig.textureReplacements = false;
     RuntimeConfigFile::WriteSetting("video", "texture_replacements", "false");
+    userConfig.textureDumps = false;
+    RuntimeConfigFile::WriteSetting("video", "texture_dumps", "false");
     g_graphicsDraft = CurrentGraphicsState();
 }
 
@@ -1135,13 +1249,16 @@ void ResetAudioPage() {
     g_audioVolumePercent = 100;
     g_audioMuted = false;
     g_audioMixWorker = true;
+    g_voiceLanguage = 1;
     g_muteHotkey = SDL_SCANCODE_BACKSLASH;
     AudioBackend::Instance().SetMasterVolume(1.0f);
     AudioBackend::Instance().SetMuted(false);
     AxDspHle::SetMixWorkerEnabled(true);
+    SinAudio_SyncVoiceLanguage(1);
     RuntimeConfigFile::SetAudioVolume(1.0f);
     RuntimeConfigFile::SetAudioMuted(false);
     RuntimeConfigFile::SetAudioMixWorker(true);
+    RuntimeConfigFile::SetVoiceLanguage(1);
     RuntimeConfigFile::SetMuteHotkey(g_muteHotkey);
 }
 
@@ -1182,6 +1299,7 @@ void ResetCurrentPage() {
         if (g_controlsPage < controls_menu::kPageCount) controls_menu::ResetPage(g_controlsPage);
         else ResetDevicesPage();
         break;
+    case kTabCheats: sin_cheats::ResetAll(); break;
     case kTabSystem: ResetSystemPage(); break;
     default: break;
     }
@@ -1195,6 +1313,7 @@ void ResetEverything() {
     ResetAudioPage();
     controls_menu::ResetAll();
     ResetDevicesPage();
+    sin_cheats::ResetAll();
     ResetSystemPage();
 }
 
@@ -1217,7 +1336,17 @@ constexpr std::array<WindowSizeItem, 11> kWindowSizes = {{
     {"960 x 720 (4:3)", 960, 720}, {"1440 x 1080 (4:3)", 1440, 1080},
 }};
 
+// One shared Apply row heads Display, Graphics and Enhancements: all three edit the same draft.
+void BuildApplyAction(ListView& v) {
+    if (v.Action("Apply changes", GraphicsDraftDirty() ? "Apply and confirm" : "Up to date",
+                 "Applies every pending Display, Graphics and Enhancements change together, then asks once whether to keep or revert them.",
+                 GraphicsDraftDirty() ? game_ui::kRowConfirm : game_ui::kRowDisabled)) {
+        ApplyGraphicsDraft();
+    }
+}
+
 void BuildDisplayPage(ListView& v) {
+    BuildApplyAction(v);
     DisplayState next = g_graphicsDraft.display;
 
     v.Section("Window");
@@ -1225,13 +1354,8 @@ void BuildDisplayPage(ListView& v) {
     v.Choice("Display mode", &next.mode, kDisplayModes, 3, static_cast<int>(AURORA_DISPLAY_MODE_WINDOWED),
              next.mode == AURORA_DISPLAY_MODE_EXCLUSIVE
                  ? "Exclusive fullscreen requests the closest native-resolution display mode to the output frame rate. Alt+Enter also switches modes."
-                 : "Windowed, borderless fullscreen or exclusive fullscreen. Choose Apply changes to preview them together.",
+                 : "Windowed, borderless fullscreen or exclusive fullscreen. Alt+Enter also switches modes.",
              game_ui::kRowConfirm);
-    if (v.Action("Apply display changes", GraphicsDraftDirty() ? "Apply and confirm" : "Up to date",
-                 "Applies all pending Display and Graphics changes together, then asks once whether to keep or revert them.",
-                 GraphicsDraftDirty() ? game_ui::kRowConfirm : game_ui::kRowDisabled)) {
-        ApplyGraphicsDraft();
-    }
 
     int sizeIndex = -1;
     static std::array<const char*, kWindowSizes.size()> sizeLabels{};
@@ -1344,32 +1468,101 @@ void BuildDisplayPage(ListView& v) {
     g_graphicsDraft.display = next;
 }
 
-struct QualityPreset {
-    float resolution;
-    int msaa;
-    int anisotropy;
-};
-// Resolution 0 is Auto (the window's pixel size). A fixed multiplier is relative to 640x480, so 2x renders
-// only 960 lines: below Auto on every 1080p or larger window. High therefore keeps Auto and adds MSAA, and
-// Medium matches the defaults (Auto, MSAA off, 16x filtering) that Reset and a fresh Config.toml produce.
-constexpr std::array<QualityPreset, 3> kPresets = {{{1.0f, 1, 4}, {0.0f, 1, 16}, {0.0f, 4, 16}}};
-constexpr std::array<const char*, 4> kGraphicsPresetNames = {"Low (original)", "Medium", "High", "Custom"};
-constexpr std::array<const char*, 5> kPresetNames = {"Low", "Medium", "High", "Ultra", "Custom"};
+// A single quality preset drives resolution, anti-aliasing, filtering, HD art, every enhancement and the
+// upscaler. The former separate Graphics and Enhancement presets overlapped and could disagree (each
+// turning the other into Custom); one preset cannot. Medium equals a fresh Config.toml and Reset.
+constexpr std::array<const char*, 6> kPresetNames = {"Original", "Low", "Medium", "High", "Ultra", "Custom"};
+constexpr int kPresetCustom = static_cast<int>(kPresetNames.size()) - 1;
 
-int DetectPreset(float resolution, int msaa, int anisotropy) {
-    for (size_t i = 0; i < kPresets.size(); ++i) {
-        if (std::fabs(kPresets[i].resolution - resolution) < 0.001f && kPresets[i].msaa == msaa &&
-            kPresets[i].anisotropy == anisotropy) {
-            return static_cast<int>(i);
-        }
+// Visits the same fields for selection and recognition (including after a config reload).
+template <typename State, typename Visit>
+void VisitPreset(int preset, bool dlss, State& s, Visit visit) {
+    if (preset == 0) {
+        // Original: the console picture at 640x480 with the original art and no enhancements.
+        visit(s.display.resolution, 1.0f);
+        visit(s.msaa, 1);
+        visit(s.anisotropy, 4);
+        visit(s.hdHud, false);
+        visit(s.hdWorld, false);
+        visit(s.enhancementsEnabled, false);
+        return;
     }
-    return static_cast<int>(kPresets.size());
+    const int tier = preset - 1;  // 0 Low, 1 Medium, 2 High, 3 Ultra
+    const bool medium = tier >= 1;
+    const bool high = tier >= 2;
+    const bool ultra = tier == 3;
+    // Resolution 0 is Auto (window pixel size). A fixed 2x renders only 960 lines, below Auto on 1080p+.
+    // MSAA stays off: High and Ultra anti-alias through temporal FSR or DLAA, which makes 4x MSAA redundant.
+    visit(s.display.resolution, 0.0f);
+    visit(s.msaa, 1);
+    visit(s.anisotropy, 16);
+    visit(s.hdHud, true);
+    visit(s.hdWorld, true);
+    visit(s.enhancementsEnabled, true);
+    visit(s.sharpeningEnabled, true);
+    visit(s.surfaceHighlights, true);
+    visit(s.enhancedBloom, medium);
+    visit(s.combatLight, medium);
+    visit(s.stageAtmosphere, medium);
+    visit(s.pixelLighting, medium);
+    visit(s.materialMaps, medium);
+    visit(s.dynamicLights, medium);
+    visit(s.ambientOcclusion, high);
+    visit(s.globalIllumination, high);
+    visit(s.projectedCaustics, high);
+    visit(s.probeMaterials, high);
+    visit(s.contactShadow, high);
+    visit(s.rtShadows, high);
+    visit(s.rtAmbientOcclusion, high);
+    visit(s.volumetricLighting, high);
+    visit(s.strongBounce, high);
+    visit(s.rayTracedGi, ultra);
+    visit(s.retainCulledGi, ultra);
+    // Screen style is tiered by cost: Low/Medium stay clean, High adds the cheap CRT pass, Ultra the full
+    // CRT + cinematic stack. Curvature/vignette stay off. Low/Medium keep the default 65% strength so an
+    // untouched config is still recognised as a preset.
+    visit(s.postFxMode, ultra ? 3 : high ? 1 : 0);
+    visit(s.postFxIntensity, ultra ? 60.0f : high ? 55.0f : 65.0f);
+    visit(s.postFxCurvature, false);
+    visit(s.postFxVignette, false);
+    // Custom texture packs are the user's own files, not a quality level: no preset touches them.
+    if (ultra && dlss) {
+        visit(s.upscaler, static_cast<int>(kUpscalerDlss));
+        visit(s.dlssMode, static_cast<int>(kDlssModeLabels.size()) - 1);  // DLAA
+        visit(s.dlssMotion, true);
+        visit(s.dlssSharpness, 0.0f);  // DLAA at native size needs no added sharpening.
+    } else if (medium && !high) {
+        // Medium renders natively: the game costs about 1 ms of GPU time at 4K, so a spatial upscale only
+        // lowers image quality.
+        visit(s.upscaler, 0);
+    } else {
+        visit(s.upscaler, static_cast<int>(high ? kUpscalerTemporal : kUpscalerFsr1));
+        visit(s.fsrQuality, ultra ? 0 : high ? static_cast<int>(kDefaultFsrQualityIndex) : 4);  // Ultra: Native AA
+        visit(s.fsrSharpness, high ? static_cast<float>(RuntimeConfigFile::kDefaultFsrSharpness) : 50.0f);
+    }
+}
+
+int DetectPreset() {
+    const bool dlss = g_graphicsDraft.upscaler == kUpscalerDlss;
+    for (int preset = 0; preset < kPresetCustom; ++preset) {
+        bool matches = true;
+        VisitPreset(preset, dlss, g_graphicsDraft, [&](const auto& field, auto value) { matches &= field == value; });
+        if (matches) return preset;
+    }
+    return kPresetCustom;
+}
+
+void ApplyPreset(int preset) {
+    AuroraDlssStatus status{};
+    aurora_get_dlss_status(&status);
+    VisitPreset(preset, status.state == AURORA_DLSS_AVAILABLE, g_graphicsDraft,
+                [](auto& field, auto value) { field = static_cast<std::decay_t<decltype(field)>>(value); });
 }
 
 void BuildUpscalingSection(ListView& v) {
-    v.Toggle("Upscaler sharpening", &g_graphicsDraft.sharpeningEnabled, true,
-             "Applies the saved sharpening strength for the selected upscaler.",
-             g_graphicsDraft.enhancementsEnabled && g_graphicsDraft.upscaler != 0 ? 0u : game_ui::kRowDisabled);
+    v.Section("Upscaling");
+    // The separate "Upscaler sharpening" switch duplicated the sharpness sliders (0% already turns the pass
+    // off). Moving a slider re-enables sharpening so an old config with the switch off cannot strand them.
     AuroraDlssStatus dlssStatus{};
     aurora_get_dlss_status(&dlssStatus);
     const bool dlssAvailable = dlssStatus.state == AURORA_DLSS_AVAILABLE;
@@ -1402,7 +1595,8 @@ void BuildUpscalingSection(ListView& v) {
         }
         if (v.Slider("FSR sharpness", &g_graphicsDraft.fsrSharpness, 0.0f, 100.0f, 5.0f, "%.0f%%",
                      static_cast<float>(RuntimeConfigFile::kDefaultFsrSharpness),
-                     "Strength of the RCAS sharpening pass after upscaling. 0% turns the pass off. Applied together with the other pending settings.")) {
+                     "Strength of the RCAS sharpening pass after upscaling. 0% turns the pass off.") & kChanged) {
+            g_graphicsDraft.sharpeningEnabled = true;
         }
         AuroraWindowSize window = aurora_get_window_size();
         AuroraUpscaleInfo info{};
@@ -1430,7 +1624,8 @@ void BuildUpscalingSection(ListView& v) {
         }
         if (v.Slider("DLSS sharpness", &g_graphicsDraft.dlssSharpness, 0.0f, 100.0f, 5.0f, "%.0f%%",
                      static_cast<float>(RuntimeConfigFile::kDefaultDlssSharpness),
-                     "Contrast-adaptive sharpening after DLSS. 0% turns it off. Applied together with the other pending settings.")) {
+                     "Contrast-adaptive sharpening after DLSS. 0% turns it off.") & kChanged) {
+            g_graphicsDraft.sharpeningEnabled = true;
         }
         if (v.Toggle("Estimate missing velocity buffers", &g_graphicsDraft.dlssMotion, false,
                      "DLSS uses game geometry for motion. When a display copy has no velocity buffer, this option estimates motion from consecutive images.",
@@ -1458,133 +1653,127 @@ void BuildUpscalingSection(ListView& v) {
     }
 }
 
-void BuildGraphicsApplyAction(ListView& v) {
-    if (v.Action("Apply graphics changes", GraphicsDraftDirty() ? "Apply and confirm" : "Up to date",
-                 "Applies all pending display, graphics and enhancement changes together, then asks once whether to keep or revert them.",
-                 GraphicsDraftDirty() ? game_ui::kRowConfirm : game_ui::kRowDisabled)) {
-        ApplyGraphicsDraft();
-    }
-}
-
-// Visit the same fields for both selection and recognition, including after a config reload.
-template <typename Visit>
-void VisitEnhancementPreset(int tier, bool dlss, Visit visit) {
-    const bool medium = tier >= 1;
-    const bool high = tier >= 2;
-    const bool ultra = tier == 3;
-    visit(&GraphicsState::enhancementsEnabled, true);
-    visit(&GraphicsState::surfaceHighlights, true);
-    visit(&GraphicsState::enhancedBloom, medium);
-    visit(&GraphicsState::combatLight, medium);
-    visit(&GraphicsState::stageAtmosphere, medium);
-    visit(&GraphicsState::pixelLighting, medium);
-    visit(&GraphicsState::ambientOcclusion, high);
-    visit(&GraphicsState::globalIllumination, high);
-    visit(&GraphicsState::projectedCaustics, high);
-    visit(&GraphicsState::probeMaterials, high);
-    visit(&GraphicsState::contactShadow, high);
-    visit(&GraphicsState::strongBounce, high);
-    visit(&GraphicsState::rayTracedGi, ultra);
-    visit(&GraphicsState::retainCulledGi, ultra);
-    visit(&GraphicsState::textureReplacements, high);
-    visit(&GraphicsState::generateMips, high);
-    // MSAA and anisotropic filtering belong to the Graphics preset; visiting them here made the two presets
-    // overwrite each other (any Enhancement preset turned the Graphics preset into Custom and vice versa).
-    visit(&GraphicsState::sharpeningEnabled, true);
-    if (ultra && dlss) {
-        visit(&GraphicsState::upscaler, kUpscalerDlss);
-        visit(&GraphicsState::dlssMode, static_cast<int>(kDlssModeLabels.size()) - 1); // DLAA
-        visit(&GraphicsState::dlssMotion, true);
-        visit(&GraphicsState::dlssSharpness, 0.0f); // DLAA at native size needs no added sharpening.
-    } else if (medium && !high) {
-        // Medium renders natively: the game costs about 1 ms of GPU time at 4K, so a spatial upscale
-        // only lowers image quality.
-        visit(&GraphicsState::upscaler, 0);
-    } else {
-        visit(&GraphicsState::upscaler, high ? kUpscalerTemporal : kUpscalerFsr1);
-        visit(&GraphicsState::fsrQuality, ultra ? 0 : high ? kDefaultFsrQualityIndex : 4); // Ultra: Native AA
-        visit(&GraphicsState::fsrSharpness, ultra || high ? static_cast<float>(RuntimeConfigFile::kDefaultFsrSharpness) : 50.0f);
-    }
-}
-
 void BuildEnhancementsPage(ListView& v) {
-    BuildGraphicsApplyAction(v);
-    v.Section("Enhancements");
-    constexpr int custom = 4;
-    int preset = custom;
-    for (int tier = 0; tier < custom; ++tier) {
-        bool matches = true;
-        VisitEnhancementPreset(tier, g_graphicsDraft.upscaler == kUpscalerDlss, [&](auto field, auto value) {
-            matches &= g_graphicsDraft.*field == value;
-        });
-        if (matches) {
-            preset = tier;
-            break;
-        }
-    }
-    if ((v.Choice("Enhancement preset", &preset, kPresetNames.data(), static_cast<int>(kPresetNames.size()), 1,
-                  "Sets effects, textures and upscaling together; resolution, MSAA and filtering stay with the Graphics preset. Medium renders natively. High adds temporal FSR. Ultra enables every effect and uses DLAA when available. Apply to preview. Textures take effect next launch.",
-                  game_ui::kRowConfirm) & kChanged) && preset < custom) {
-        AuroraDlssStatus status{};
-        aurora_get_dlss_status(&status);
-        VisitEnhancementPreset(preset, status.state == AURORA_DLSS_AVAILABLE, [&](auto field, auto value) {
-            g_graphicsDraft.*field = value;
-        });
-    }
+    BuildApplyAction(v);
+    v.Note("The Quality preset on the Graphics tab sets every row here together.");
     v.Toggle("Enable enhancements", &g_graphicsDraft.enhancementsEnabled, true,
-             "Lighting, bloom and upscaling switch on Apply. Texture packs, MSAA and anisotropic filtering use this setting at launch.");
+             "Master switch. Lighting, bloom, screen style and upscaling switch on Apply; texture packs use it at launch.");
+    const uint32_t on = g_graphicsDraft.enhancementsEnabled ? 0u : game_ui::kRowDisabled;
+
+    v.Section("Lighting");
+    v.Toggle("Per-pixel material lighting", &g_graphicsDraft.pixelLighting, true,
+             "Evaluates authored lights across opaque surfaces with compatible materials and normals.", on);
+    v.Toggle("Surface highlights", &g_graphicsDraft.surfaceHighlights, true,
+             "Adds a soft highlight to eligible opaque materials using the original scene lights.", on);
+    v.Toggle("HD material detail", &g_graphicsDraft.materialMaps, true,
+             "Normal, gloss and cavity maps for the HD world textures: surfaces catch light with real relief.", on);
+    v.Toggle("Material reflections", &g_graphicsDraft.probeMaterials, false,
+             "Adds a subtle sheen to lit paint and stronger reflections to authored glossy surfaces.", on);
+    v.Toggle("Combat lighting", &g_graphicsDraft.combatLight, true,
+             "Brief light flashes on lit surfaces at shot impacts, charged hits and explosions.", on);
+    v.Toggle("Dynamic projectile lighting", &g_graphicsDraft.dynamicLights, true,
+             "Shots, lasers and muzzle flashes carry coloured light onto nearby surfaces as they travel.", on);
+    v.Toggle("Stage atmosphere", &g_graphicsDraft.stageAtmosphere, true,
+             "Wavelength-dependent underwater absorption in Stage 2 and distance haze in Stage 5 from the original fog palette.", on);
+    v.Toggle("Volumetric lighting", &g_graphicsDraft.volumetricLighting, false,
+             "Light scatters through the stage atmosphere: shadowed sun shafts and glowing haze around shots and blasts.", on);
+    v.Toggle("Projected caustics", &g_graphicsDraft.projectedCaustics, false,
+             "Projects moving water-light patterns onto opaque, fogged Stage 2 surfaces.", on);
+
+    v.Section("Shadows and occlusion");
     v.Toggle("Ambient occlusion", &g_graphicsDraft.ambientOcclusion, false,
-             "Uses scene depth to shade nearby surface intersections before HUD composition.",
-             g_graphicsDraft.enhancementsEnabled ? 0u : game_ui::kRowDisabled);
+             "Screen-space: uses scene depth to shade nearby surface intersections.", on);
+    v.Toggle("Ray-traced ambient occlusion", &g_graphicsDraft.rtAmbientOcclusion, false,
+             "Darkens creases, corners and contact areas by tracing short rays against the scene geometry.", on);
+    v.Toggle("Actor contact shadows", &g_graphicsDraft.contactShadow, false,
+             "Softens contact with the ground beneath one active actor shadow.", on);
+    v.Toggle("Ray-traced sun shadows", &g_graphicsDraft.rtShadows, false,
+             "Traces shadows from the stage's main light through the 3D scene, including scenery outside the view.", on);
+
+    v.Section("Global illumination");
     v.Toggle("Screen-space global illumination", &g_graphicsDraft.globalIllumination, false,
-             "Bounces colored light between visible surfaces before the HUD is drawn.",
-             g_graphicsDraft.enhancementsEnabled ? 0u : game_ui::kRowDisabled);
+             "Bounces coloured light between visible surfaces.", on);
     v.Toggle("Ray-traced global illumination", &g_graphicsDraft.rayTracedGi, false,
-             "Traces bounce light through the 3D scene. Takes priority over screen-space GI.",
-             g_graphicsDraft.enhancementsEnabled ? 0u : game_ui::kRowDisabled);
+             "Traces bounce light through the 3D scene. Takes priority over screen-space GI.", on);
     v.Toggle("Retain culled scenery for RTGI", &g_graphicsDraft.retainCulledGi, false,
              "Keeps recently seen scenery in the ray tracer after it moves outside the view.",
              g_graphicsDraft.enhancementsEnabled && g_graphicsDraft.rayTracedGi ? 0u : game_ui::kRowDisabled);
-    v.Toggle("Dramatic bounce lighting", &g_graphicsDraft.strongBounce, true,
-             "Boosts reflected light and color bleed. Off uses a restrained bounce.",
+    v.Toggle("Dramatic bounce lighting", &g_graphicsDraft.strongBounce, false,
+             "Boosts reflected light and colour bleed. Off uses a restrained bounce.",
              g_graphicsDraft.enhancementsEnabled && (g_graphicsDraft.globalIllumination || g_graphicsDraft.rayTracedGi)
                  ? 0u : game_ui::kRowDisabled);
-    v.Toggle("Projected caustics", &g_graphicsDraft.projectedCaustics, false,
-             "Projects moving water-light patterns onto opaque, fogged Stage 2 surfaces.",
-             g_graphicsDraft.enhancementsEnabled ? 0u : game_ui::kRowDisabled);
-    v.Toggle("Surface highlights", &g_graphicsDraft.surfaceHighlights, false,
-             "Adds a soft highlight to eligible opaque materials using the original scene lights.",
-             g_graphicsDraft.enhancementsEnabled ? 0u : game_ui::kRowDisabled);
-    v.Toggle("Material reflections", &g_graphicsDraft.probeMaterials, false,
-             "Adds a subtle sheen to lit paint and stronger reflections to authored glossy surfaces.",
-             g_graphicsDraft.enhancementsEnabled ? 0u : game_ui::kRowDisabled);
-    v.Toggle("Combat lighting", &g_graphicsDraft.combatLight, false,
-             "Adds brief local light to shot impacts, charged hits and explosions.",
-             g_graphicsDraft.enhancementsEnabled ? 0u : game_ui::kRowDisabled);
-    v.Toggle("Actor contact shadows", &g_graphicsDraft.contactShadow, false,
-             "Softens contact with the ground beneath one active actor shadow.",
-             g_graphicsDraft.enhancementsEnabled ? 0u : game_ui::kRowDisabled);
-    v.Toggle("Stage atmosphere", &g_graphicsDraft.stageAtmosphere, false,
-             "Adds wavelength-dependent underwater absorption in Stage 2 and distance haze in Stage 5 using the original fog palette.",
-             g_graphicsDraft.enhancementsEnabled ? 0u : game_ui::kRowDisabled);
-    v.Toggle("Per-pixel material lighting", &g_graphicsDraft.pixelLighting, false,
-             "Evaluates authored lights across opaque surfaces with compatible materials and normals.",
-             g_graphicsDraft.enhancementsEnabled ? 0u : game_ui::kRowDisabled);
-    v.Toggle("Enhanced bloom", &g_graphicsDraft.enhancedBloom, false,
-             "Adds a soft halo to bright scene details when Scene glow and blur is enabled in Graphics.",
+
+    v.Section("Screen style");
+    v.Toggle("Enhanced bloom", &g_graphicsDraft.enhancedBloom, true,
+             "Adds a soft halo to bright scene details. Needs Scene glow and blur (Graphics tab).",
              g_graphicsDraft.sceneGlow && g_graphicsDraft.enhancementsEnabled ? 0u : game_ui::kRowDisabled);
+    static constexpr const char* kPostFxLabels[] = {"Off", "CRT Royale", "Cinematic", "CRT + Cinematic"};
+    int postFxIndex = std::clamp(g_graphicsDraft.postFxMode, 0, 3);
+    if (v.Choice("Screen style", &postFxIndex, kPostFxLabels, 4, 0,
+                 "Final-image style pass. CRT Royale adds beam scanlines, an aperture-grille mask and phosphor halation. Cinematic adds god rays, atmosphere particles, anamorphic bloom and film grain.",
+                 on, "Off") & kChanged) {
+        g_graphicsDraft.postFxMode = postFxIndex;
+    }
+    const uint32_t styleOn = g_graphicsDraft.enhancementsEnabled && g_graphicsDraft.postFxMode != 0 ? 0u : game_ui::kRowDisabled;
+    (void)v.Slider("Screen style strength", &g_graphicsDraft.postFxIntensity, 0.0f, 100.0f, 5.0f, "%.0f%%", 65.0f,
+             "Strength of the screen style pass.", styleOn, "65%");
+    const uint32_t crtOn = g_graphicsDraft.enhancementsEnabled && (g_graphicsDraft.postFxMode & 1) != 0 ? 0u : game_ui::kRowDisabled;
+    v.Toggle("CRT screen curvature", &g_graphicsDraft.postFxCurvature, false,
+             "Optional tube-glass warp. Off keeps the image flat (recommended for pixel art).", crtOn);
+    v.Toggle("CRT vignette", &g_graphicsDraft.postFxVignette, false,
+             "Optional edge darkening. Off keeps uniform brightness to the screen edge.", crtOn);
+
+    BuildUpscalingSection(v);
+
+    v.Section("Custom texture packs");
     v.Toggle("Custom textures", &g_graphicsDraft.textureReplacements, false,
-             "Loads replacement textures from texture_replacements/ next to Config.toml.", game_ui::kRowNextLaunch);
+             "Loads replacement textures from texture_replacements/ next to Config.toml. They take priority over the built-in HD art.",
+             game_ui::kRowNextLaunch);
+    const uint32_t packOn = game_ui::kRowNextLaunch | (g_graphicsDraft.textureReplacements ? 0u : game_ui::kRowDisabled);
     v.Toggle("Generate missing texture mipmaps", &g_graphicsDraft.generateMips, false,
-             "Builds smoother distance levels when a replacement color texture supplies only its base image.",
-             game_ui::kRowNextLaunch | (g_graphicsDraft.textureReplacements ? 0u : game_ui::kRowDisabled));
+             "Builds smoother distance levels when a replacement colour texture supplies only its base image.", packOn);
+    v.Toggle("Dump unmatched textures", &g_graphicsDraft.textureDumps, false,
+             "For pack authors: writes every texture without a replacement to the cache folder.", packOn);
+}
+
+void BuildGraphicsPage(ListView& v) {
+    BuildApplyAction(v);
+    int preset = DetectPreset();
+    if ((v.Choice("Quality preset", &preset, kPresetNames.data(), static_cast<int>(kPresetNames.size()), 2,
+                  "Sets resolution, filtering, HD art, every enhancement and upscaling together. Original is the console's 640x480 picture. "
+                  "Low upscales with FSR 1 for weak GPUs. Medium renders natively with the light effects (the default). High adds ray-traced "
+                  "lighting and temporal FSR. Ultra enables everything and uses DLAA when available. Apply to preview; filtering takes effect next launch.",
+                  game_ui::kRowConfirm) & kChanged) && preset < kPresetCustom) {
+        ApplyPreset(preset);
+    }
+
+    DisplayState next = g_graphicsDraft.display;
+    const bool draftUpscalerActive =
+        g_graphicsDraft.enhancementsEnabled && ((g_graphicsDraft.upscaler == kUpscalerFsr1 && g_graphicsDraft.fsrQuality > 0) ||
+        g_graphicsDraft.upscaler == kUpscalerTemporal || g_graphicsDraft.upscaler == kUpscalerDlss);
+
+    v.Section("Image quality");
+    int resolutionIndex = 0;
+    static std::array<const char*, kResolutions.size()> resolutionLabels{};
+    for (size_t i = 0; i < kResolutions.size(); ++i) {
+        resolutionLabels[i] = kResolutions[i].label;
+        if (std::fabs(kResolutions[i].scale - next.resolution) < 0.001f) resolutionIndex = static_cast<int>(i);
+    }
+    // Default 0 (Auto) matches the Config.toml fallback and Reset page.
+    if (v.Choice("Resolution scale", &resolutionIndex, resolutionLabels.data(), static_cast<int>(resolutionLabels.size()), 0,
+                 draftUpscalerActive
+                     ? "Not used while an upscaler is on: Upscaling on the Enhancements tab sets the internal resolution from the window size."
+                     : "Rendering scale relative to the original 640x480 picture. Native (1x) is the original look. 6x and 8x are capped to 4x while frame interpolation is on.",
+                 game_ui::kRowConfirm | (draftUpscalerActive ? game_ui::kRowDisabled : 0u)) & kChanged) {
+        next.resolution = kResolutions[static_cast<size_t>(resolutionIndex)].scale;
+    }
     static constexpr const char* kMsaaLabels[] = {"Off", "4x"};
     int msaaIndex = 0;
     for (size_t i = 0; i < SystemSettings::kMsaaChoices.size(); ++i) {
         if (SystemSettings::kMsaaChoices[i] == g_graphicsDraft.msaa) msaaIndex = static_cast<int>(i);
     }
     if (v.Choice("Anti-aliasing (MSAA)", &msaaIndex, kMsaaLabels, static_cast<int>(SystemSettings::kMsaaChoices.size()), 0,
-                 "Off is the safest. Higher values cost GPU time and are untested with every effect.",
+                 "Off is the safest; temporal FSR and DLAA already anti-alias. 4x costs GPU time and is untested with every effect.",
                  game_ui::kRowNextLaunch, "Off") & kChanged) {
         g_graphicsDraft.msaa = SystemSettings::kMsaaChoices[static_cast<size_t>(msaaIndex)];
     }
@@ -1597,75 +1786,24 @@ void BuildEnhancementsPage(ListView& v) {
                  "Sharper textures at grazing angles.", game_ui::kRowNextLaunch, "16x") & kChanged) {
         g_graphicsDraft.anisotropy = SystemSettings::kAnisotropyChoices[static_cast<size_t>(anisoIndex)];
     }
-
-    BuildUpscalingSection(v);
-}
-
-void BuildGraphicsPage(ListView& v) {
-    DisplayState next = g_graphicsDraft.display;
-    const bool draftUpscalerActive =
-        g_graphicsDraft.enhancementsEnabled && ((g_graphicsDraft.upscaler == kUpscalerFsr1 && g_graphicsDraft.fsrQuality > 0) ||
-        g_graphicsDraft.upscaler == kUpscalerTemporal || g_graphicsDraft.upscaler == kUpscalerDlss);
-
-    v.Note("A green star marks the recommended value of a row.");
     v.Toggle("Scene glow and blur", &g_graphicsDraft.sceneGlow, true,
-             "Draws the original glare, blur trails and full-screen blur. Turning this off also suppresses enhanced bloom.");
+             "The original glare, blur trails and full-screen blur. Off also suppresses enhanced bloom.");
     v.Toggle("HD HUD and text", &g_graphicsDraft.hdHud, true,
-             "Rebuilt high-resolution HUD, reticles, text, subtitles and menus that stay sharp at 4K. Off shows the original low-resolution art. Your own texture pack takes priority.");
+             "Rebuilt high-resolution HUD, reticles, text, subtitles and menus. Off shows the original low-resolution art.");
     v.Toggle("HD world and character textures", &g_graphicsDraft.hdWorld, true,
-             "Remastered 4x environment, object and character textures that stay sharp at 4K. Needs about 350 MB of extra video memory. Off shows the original art. Your own texture pack takes priority.");
-    v.Section("Quality");
-    int preset = DetectPreset(next.resolution, g_graphicsDraft.msaa, g_graphicsDraft.anisotropy);
-    if (v.Choice("Graphics preset", &preset, kGraphicsPresetNames.data(), static_cast<int>(kGraphicsPresetNames.size()), 1,
-                 "Sets resolution scale, anti-aliasing and anisotropic filtering together. Low is the original 640x480 picture, Medium renders at the window size (the default) and High adds 4x MSAA. Resolution changes on Apply. Anti-aliasing and filtering take effect next launch.",
-                 game_ui::kRowConfirm) & kChanged) {
-        if (preset < static_cast<int>(kPresets.size())) {
-            const QualityPreset& p = kPresets[static_cast<size_t>(preset)];
-            next.resolution = p.resolution;
-            g_graphicsDraft.msaa = p.msaa;
-            g_graphicsDraft.anisotropy = p.anisotropy;
-        }
-    }
-    BuildGraphicsApplyAction(v);
-
-    int resolutionIndex = 0;
-    static std::array<const char*, kResolutions.size()> resolutionLabels{};
-    for (size_t i = 0; i < kResolutions.size(); ++i) {
-        resolutionLabels[i] = kResolutions[i].label;
-        if (std::fabs(kResolutions[i].scale - next.resolution) < 0.001f) resolutionIndex = static_cast<int>(i);
-    }
-    // Default 0 (Auto) matches the Config.toml fallback and Reset page.
-    if (v.Choice("Resolution scale", &resolutionIndex, resolutionLabels.data(), static_cast<int>(resolutionLabels.size()), 0,
-                 draftUpscalerActive
-                     ? "Not used while an upscaler is on: Upscaler on the Enhancements tab sets the internal resolution from the window size."
-                     : "Rendering scale relative to the original 640x480 picture. Native (1x) is the original look. 6x and 8x are capped to 4x while frame interpolation is on.",
-                 game_ui::kRowConfirm | (draftUpscalerActive ? game_ui::kRowDisabled : 0u)) & kChanged) {
-        next.resolution = kResolutions[static_cast<size_t>(resolutionIndex)].scale;
-    }
-
-
+             "Remastered 4x environment, object and character textures (about 350 MB of extra video memory). Off shows the original art.");
 
     // The built-in transform-based interpolation; it is not AMD's optical-flow FSR 3 Frame Generation (docs/FSR-NOTES.md).
-    v.Section("Frame generation");
-    const bool fgBackend = FrameGenerationSupportedBackend();
-    v.Toggle("NVIDIA DLSS Frame Generation (2x)", &g_graphicsDraft.frameGeneration, false,
-             fgBackend ? "Enable before launch to prepare the presentation window. Requires DLSS or DLAA. While generated frames are confirmed it replaces the Frame rate interpolation and uses Reflex; otherwise Frame rate stays in charge."
-                       : "Requires Direct3D 12 (set graphics_api = \"d3d12\" or \"auto\" in Config.toml).",
-             game_ui::kRowNextLaunch | (fgBackend || g_graphicsDraft.frameGeneration ? 0u : game_ui::kRowDisabled));
-    if (g_frameGeneration) v.Info("Generated frames", !fgBackend ? "Unavailable (needs Direct3D 12)"
-                                  : aurora_frame_generation_active() ? "Active (NVIDIA confirmed; Frame rate interpolation paused)"
-                                  : "Inactive (requires launch support, DLSS or DLAA, and a focused window); Frame rate interpolation is used");
-    v.Toggle("NVIDIA Reflex", &g_graphicsDraft.reflex, true,
-             "Enable driver low-latency pacing on a supported NVIDIA GPU in Direct3D 12. Applies with graphics changes.");
-    if (g_reflex || FrameGenerationRequested()) v.Info("Reflex driver", aurora_reflex_active() ? "Active" : "Unavailable");
+    v.Section("Frame rate");
     static std::array<const char*, kFrameRates.size()> frameRateLabels{};
     for (size_t i = 0; i < kFrameRates.size(); ++i) {
         frameRateLabels[i] = kFrameRates[i].label;
     }
-    if (v.Choice("Frame rate", &next.interpolation, frameRateLabels.data(), static_cast<int>(frameRateLabels.size()), 0,
-                 "How many frames are shown per game frame. The game itself (logic, physics, audio, timing) always runs at its original 60 Hz. Extra frames are interpolated from object and camera motion, so they may show artifacts and cost GPU and CPU time. Match display follows your monitor; Uncapped presents as fast as the GPU allows (VSync is ignored).",
-                 game_ui::kRowConfirm | game_ui::kRowExperimental) & kChanged) {
-    }
+    v.Choice("Frame rate", &next.interpolation, frameRateLabels.data(), static_cast<int>(frameRateLabels.size()), 0,
+             "Frames shown per game frame. The game itself always runs at its original 60 Hz; extra frames are interpolated from object and camera motion, "
+             "so they may show artifacts and cost GPU and CPU time. Match display follows your monitor; Uncapped ignores VSync. "
+             "For tear-free motion turn on VSync or VRR (Display tab).",
+             game_ui::kRowConfirm | game_ui::kRowExperimental);
     int capIndex = static_cast<int>(kFrameRateCaps.size()) - 1;
     for (size_t i = 0; i < kFrameRateCaps.size(); ++i) {
         if (g_graphicsDraft.frameRateCap <= kFrameRateCaps[i]) {
@@ -1675,12 +1813,21 @@ void BuildGraphicsPage(ListView& v) {
     }
     static constexpr const char* kCapLabels[] = {"240 FPS", "360 FPS", "500 FPS", "1000 FPS"};
     if (v.Choice("Frame rate limit", &capIndex, kCapLabels, static_cast<int>(kFrameRateCaps.size()), 3,
-                 "Hard upper limit for every mode above Original, so Match display and Uncapped cannot run away on a fast GPU. Fixed rates above the limit are lowered to it.",
+                 "Hard upper limit for every mode above Original, so Match display and Uncapped cannot run away on a fast GPU.",
                  IsHighFrameRateIndex(next.interpolation) ? 0u : game_ui::kRowDisabled) & kChanged) {
         g_graphicsDraft.frameRateCap = kFrameRateCaps[static_cast<size_t>(capIndex)];
     }
-    v.Note("Turn VSync on (Display tab) for tear-free motion at a fixed rate or Match display; with VSync the rate cannot exceed the display refresh.");
-
+    const bool fgBackend = FrameGenerationSupportedBackend();
+    v.Toggle("NVIDIA DLSS Frame Generation (2x)", &g_graphicsDraft.frameGeneration, false,
+             fgBackend ? "Needs DLSS or DLAA. While generated frames are confirmed it replaces the Frame rate interpolation and uses Reflex; otherwise Frame rate stays in charge."
+                       : "Requires Direct3D 12 (set graphics_api = \"d3d12\" or \"auto\" in Config.toml).",
+             game_ui::kRowNextLaunch | (fgBackend || g_graphicsDraft.frameGeneration ? 0u : game_ui::kRowDisabled));
+    if (g_frameGeneration) v.Info("Generated frames", !fgBackend ? "Unavailable (needs Direct3D 12)"
+                                  : aurora_frame_generation_active() ? "Active (Frame rate interpolation paused)"
+                                  : "Inactive (needs DLSS or DLAA and a focused window)");
+    v.Toggle("NVIDIA Reflex", &g_graphicsDraft.reflex, true,
+             "Driver low-latency pacing on a supported NVIDIA GPU in Direct3D 12.");
+    if (g_reflex || FrameGenerationRequested()) v.Info("Reflex driver", aurora_reflex_active() ? "Active" : "Unavailable");
 
     v.Section("Advanced");
     v.Toggle("Disable copy filter", &g_graphicsDraft.disableCopyFilter, true,
@@ -1689,11 +1836,7 @@ void BuildGraphicsPage(ListView& v) {
              "Avoids stutter while pipelines build; some effects may flicker on first use.", 0, "On");
     v.Toggle("Run GX on its own thread", &g_graphicsDraft.gxWorker, true,
              "Processes graphics commands on a separate thread.", game_ui::kRowNextLaunch, "On");
-    v.Toggle("Dump unmatched textures", &g_graphicsDraft.textureDumps, false,
-             "Writes every texture without a replacement to the cache folder (needs custom textures).",
-             game_ui::kRowNextLaunch | (g_graphicsDraft.textureReplacements ? 0u : game_ui::kRowDisabled));
-    v.Info("Graphics API", GraphicsApiDisplayName());
-    v.Note("The game reads graphics_api from Config.toml at launch.");
+    v.Info("Graphics API", std::string(GraphicsApiDisplayName()) + " (graphics_api in Config.toml)");
 
     g_graphicsDraft.display = next;
 }
@@ -1717,6 +1860,13 @@ void BuildAudioPage(ListView& v) {
         g_muteDeadline = Clock::now() + std::chrono::seconds(8);
         g_muteModal = game_ui::ModalState{};
     }
+    v.Section("Voice");
+    const char* voiceLanguages[] = {"Japanese", "English"};
+    if (v.Choice("Language", &g_voiceLanguage, voiceLanguages, 2, 1,
+                 "Select a language for in-game voice. Stage voices switch the next time a stage loads.") & kChanged) {
+        SinAudio_SyncVoiceLanguage(static_cast<uint8_t>(g_voiceLanguage));
+        RuntimeConfigFile::SetVoiceLanguage(g_voiceLanguage);
+    }
     v.Section("Advanced");
     if (v.Toggle("Mix audio on a worker thread", &g_audioMixWorker, true,
                  "Runs the AX/DSP voice mix off the game thread. Turn this off if you suspect an audio problem; the mix then runs inline.",
@@ -1724,6 +1874,34 @@ void BuildAudioPage(ListView& v) {
         // Applies immediately: SetMixWorkerEnabled joins any in-flight mix before switching.
         AxDspHle::SetMixWorkerEnabled(g_audioMixWorker);
         RuntimeConfigFile::SetAudioMixWorker(g_audioMixWorker);
+    }
+}
+
+void BuildCheatsPage(ListView& v) {
+    // Same set as the Gecko codes Dolphin downloads for R2VE01 (codes.rc24.xyz); see sin_cheats.h.
+    struct Row { uint32_t bit; const char* label; const char* help; };
+    static constexpr Row kRows[] = {
+        {kSinCheatInfiniteHp, "Infinite health", "Your health refills to full every frame. (Dolphin: Infinite HP)"},
+        {kSinCheatInvincible, "Invincible",
+         "Hits never lower your health. (Dolphin: Invincible, extended to every damage path and limited to the players)"},
+        {kSinCheatQuickCharge, "Quick charge + quick launch", "Charge shots are always full and recharge instantly."},
+        {kSinCheatSpeedUp, "Speed up", "Faster player movement. (Dolphin: Speed Up)"},
+    };
+    v.Section("Player");
+    for (const Row& row : kRows) {
+        bool on = SinCheatOn(row.bit);
+        if (v.Toggle(row.label, &on, false, row.help) & kChanged) sin_cheats::Set(row.bit, on);
+    }
+    v.Section("Score");
+    static constexpr uint32_t kSteps[] = {1, 10, 100, 1000};
+    const char* steps[] = {"Off", "+10", "+100", "+1000"};
+    int step = 0;
+    for (int i = 0; i < 4; ++i) {
+        if (SinCheatDestroyedStep() == kSteps[i]) step = i;
+    }
+    if (v.Choice("Destroyed count per kill", &step, steps, 4, 0,
+                 "Adds this many to the Destroyed counter for each enemy. (Dolphin: Add (Amount) to Destroyed)") & kChanged) {
+        sin_cheats::SetDestroyedStep(kSteps[step]);
     }
 }
 
@@ -1967,6 +2145,15 @@ void DrawTabIcon(ImDrawList* dl, int tab, ImVec2 c, float s, ImU32 colour, float
         dl->AddCircleFilled(ImVec2(c.x + s * 0.36f, c.y + s * 0.1f), s * 0.06f, col, 10);
         break;
     }
+    case kTabCheats: {
+        const ImVec2 star[10] = {
+            ImVec2(c.x, c.y - s * 0.5f), ImVec2(c.x + s * 0.12f, c.y - s * 0.16f), ImVec2(c.x + s * 0.48f, c.y - s * 0.15f),
+            ImVec2(c.x + s * 0.19f, c.y + s * 0.06f), ImVec2(c.x + s * 0.3f, c.y + s * 0.4f), ImVec2(c.x, c.y + s * 0.2f),
+            ImVec2(c.x - s * 0.3f, c.y + s * 0.4f), ImVec2(c.x - s * 0.19f, c.y + s * 0.06f), ImVec2(c.x - s * 0.48f, c.y - s * 0.15f),
+            ImVec2(c.x - s * 0.12f, c.y - s * 0.16f)};
+        dl->AddPolyline(star, 10, col, ImDrawFlags_Closed, t);
+        break;
+    }
     case kTabSystem: {
         dl->AddCircle(c, s * 0.26f, col, 20, t);
         for (int i = 0; i < 8; ++i) {
@@ -2122,6 +2309,7 @@ void DrawMenu(game_ui::Frame& in, bool interactive) {
     case kTabEnhancements: BuildEnhancementsPage(v); break;
     case kTabAudio: BuildAudioPage(v); break;
     case kTabControls: BuildControlsPage(v); break;
+    case kTabCheats: BuildCheatsPage(v); break;
     case kTabSystem: BuildSystemPage(v); break;
     default: break;
     }
@@ -2189,7 +2377,7 @@ void DrawRevertPrompt(game_ui::Frame& in) {
     game_ui::ModalSpec spec;
     spec.title = "Keep display settings?";
     spec.lines = {"The previous settings return in " + std::to_string(static_cast<int>(std::ceil(remaining))) +
-                  " seconds unless you keep these.", AimSettings::Get().playStationPrompts
+                  " seconds unless you keep these.", AimSettings::Get().IsPlayStationPrompts()
                       ? "Press Square to confirm and keep these settings."
                       : "Press X to confirm and keep these settings."};
     spec.buttons = {"Keep", "Revert"};
@@ -2547,7 +2735,7 @@ void ReleaseControllers() noexcept {
 
 // QA hook: SIN_UI_FUZZ=<seed>,<interval_ms>,<key list e.g. DOWN+UP+LEFT+RIGHT+ENTER+TAB+DEL+F10> pushes random key presses
 // into the SDL queue once SIN_UI_FUZZ_START seconds have passed (logs each key to the console for replay).
-// Capture aid: SIN_TRAILER_MENU="TAG:OPEN,+N:KEY,+N:KEY,..." opens the options overlay when the trailer
+// Capture aid: SIN_TRAILER_MENU="TAG:OPEN,+N:KEY,+N:KEY,..." (, or ; separated) opens the options overlay when the trailer
 // bot's frame tag reaches TAG, then presses each KEY N overlay frames after the previous step (the game
 // may pause behind the overlay, so later steps count overlay frames, not guest frames). Keys: Q E UP
 // DOWN LEFT RIGHT ENTER ESC.
@@ -2563,7 +2751,7 @@ void RunTrailerMenuScript() {
             {"ESC", SDL_SCANCODE_ESCAPE}};
         std::string spec = env;
         for (size_t at = 0; at < spec.size();) {
-            size_t comma = spec.find(',', at);
+            size_t comma = spec.find_first_of(",;", at);
             const std::string item = spec.substr(at, comma == std::string::npos ? std::string::npos : comma - at);
             const size_t colon = item.find(':');
             if (colon != std::string::npos) {
@@ -2679,6 +2867,7 @@ void Draw() noexcept {
     io.ConfigFlags &= ~(ImGuiConfigFlags_NavEnableGamepad | ImGuiConfigFlags_NavEnableKeyboard);
     PollGamepadMenuChord();
     ApplyConfiguredMappings();
+    SinAudio_SyncVoiceLanguage(static_cast<uint8_t>(g_voiceLanguage));
     PersistDisplayModeIfChanged();
     // DLSS-G confirms asynchronously; hand presentation back to the built-in interpolation if it never starts
     // or stops, and take it away once generated frames are confirmed.
@@ -2695,7 +2884,6 @@ void Draw() noexcept {
         DrawShaderCompilationStatus();
     }
     DrawFpsOverlay();
-    controls_menu::DrawHud();
     const bool modal = AnyModalActive();
     DrawMenu(in, !modal);
     DrawModals(in);

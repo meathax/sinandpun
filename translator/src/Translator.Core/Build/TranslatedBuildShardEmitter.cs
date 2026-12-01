@@ -648,7 +648,11 @@ public static partial class TranslatedBuildShardEmitter
             {
                 var functionSource = function.SourceText ?? File.ReadAllText(function.SourcePath);
                 functionSource = RegistrationMarkerRegex().Replace(functionSource, string.Empty);
-                if (s_starSuccessorCoop) functionSource = StarSuccessorCoop.Lower(function.Address, functionSource);
+                if (s_starSuccessorCoop)
+                {
+                    functionSource = StarSuccessorCoop.Lower(function.Address, functionSource);
+                    functionSource = StarSuccessorCheats.Lower(function.Address, functionSource);
+                }
                 functionSource = LowerStableDirectCalls(functionSource, traits);
                 if (s_loopPollFunctions.Count > 0 && s_loopPollFunctions.Contains(function.Address))
                 {

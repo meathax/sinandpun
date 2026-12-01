@@ -23,10 +23,13 @@
 #include "../gfx/presentation.hpp"
 #include "../gfx/recording.hpp"
 #include "../gfx/render_worker.hpp"
+#include "../gfx/resource_cache.hpp"
 #include "../internal.hpp"
 #include "../window.hpp"
 #include "dlss.hpp"
 #include "gpu_prof.hpp"
+#include "post_fx.hpp"
+#include "scene_fx.hpp"
 
 #ifdef WEBGPU_DAWN
 #include "../dawn/TracyPlatform.hpp"
@@ -115,6 +118,22 @@ struct ResampleUniformBlock {
   alignas(16) std::array<float, 4> projection{};
   std::array<float, 2> screenCenter{};
 };
+
+// Present resample/replay uniforms only change when the pass or camera changes, so idle re-renders
+// of the same guest frame otherwise re-upload identical blocks several times per present.
+struct ResampleUniformCacheEntry {
+  WGPUBuffer buffer = nullptr;
+  uint32_t epoch = 0;
+  ResampleUniformBlock value{};
+};
+constexpr size_t ResampleUniformCacheSize = 16;
+thread_local std::array<ResampleUniformCacheEntry, ResampleUniformCacheSize> g_resampleUniformCache{};
+std::atomic_uint32_t g_resampleUniformEpoch{1};
+
+bool same_resample_uniform(const ResampleUniformBlock& a, const ResampleUniformBlock& b) noexcept {
+  return a.samplerMode == b.samplerMode && a.frameWidth == b.frameWidth && a.frameHeight == b.frameHeight &&
+         a.bounceGain == b.bounceGain && a.projection == b.projection && a.screenCenter == b.screenCenter;
+}
 
 constexpr std::string_view resampleShaderSource = R"(
 struct Uniforms {
@@ -275,7 +294,8 @@ fn trace_bounce(origin: vec3f, direction: vec3f, reach: f32, dim: vec2i) -> vec4
     // Off-screen or occluded surfaces retain their own material radiance.
     let normal = normalize(cross(tri.b-tri.a,tri.c-tri.a));
     let facing = abs(dot(normal,direction));
-    var light = vec3f(tri.red,tri.green,tri.blue) * (0.28+0.20*abs(normal.y));
+    // Scene FX tags object triangles with a negative red channel.
+    var light = vec3f(abs(tri.red),tri.green,tri.blue) * (0.28+0.20*abs(normal.y));
     let z = -worldHit.z;
     let ndc = vec2f(worldHit.x,-worldHit.y)*uniforms.projection.xy/max(z,1e-6)+uniforms.screen_center;
     if (z>0.0 && all(abs(ndc)<vec2f(1))) {
@@ -321,7 +341,9 @@ fn gather_bounce(p: vec2i, dim: vec2i) -> vec4f {
                                vec2f(-1,0),vec2f(-0.707,-0.707),vec2f(0,-1),vec2f(0.707,-0.707));
     // Only local geometry contributes to screen-space GI. Long screen-space
     // offsets copy foreground silhouettes onto unrelated receivers.
-    let radius = clamp(0.045*f32(dim.y),8.0,44.0);
+    // The 44 px cap was tuned at 1080 rows; scale it with height above that so
+    // the search covers the same screen fraction at higher internal resolutions.
+    let radius = clamp(0.045*f32(dim.y),8.0,44.0*max(1.0,f32(dim.y)/1080.0));
     var light = vec3f(0);
     var blocked = 0.0;
     for (var i=0; i<8; i++) {
@@ -364,9 +386,12 @@ fn fs_bounce(in: VertexOutput) -> @location(0) vec4<f32> {
         let depth = eye_depth(pixel);
         var sum = vec4f(0);
         var total = 0.0;
+        // Tap spacing of 2 cells was tuned at 1080 rows (270 quarter rows). Widen it
+        // with resolution so the denoise footprint stays a fixed fraction of the screen.
+        let tap_stride = max(2, i32(round(f32(reduced.y)/135.0)));
         for (var y=-4;y<=4;y++) { for (var x=-4;x<=4;x++) {
             let offset = vec2i(x,y);
-            let q = clamp(vec2i(in.position.xy)+2*offset,vec2i(0),reduced-1);
+            let q = clamp(vec2i(in.position.xy)+tap_stride*offset,vec2i(0),reduced-1);
             let neighbor = min(q*4+2,dim-1);
             if (textureLoad(scene_depth,neighbor,0).r <= 1e-7) { continue; }
             let error = abs(eye_depth(neighbor)-depth)/max(depth,1e-6);
@@ -430,11 +455,29 @@ fn fs_bounce(in: VertexOutput) -> @location(0) vec4<f32> {
             total += w;
         }}
         let indirect = sum/max(total,0.002);
-        // Both GI paths shade the receiver with a bounded relative gain. This
-        // keeps isolated hits from washing dark metal white in strong-bounce mode.
-        let gain = uniforms.bounce_gain * indirect / (vec3f(0.20)+indirect);
-        let response = 0.45 * gain / (vec3f(1.0)+gain);
-        return vec4f(base.rgb + base.rgb*(1.0-base.rgb)*response,base.a);
+        let occlusion = blocked/max(total,0.002);
+        // Enhanced-vanilla composite: GI redistributes the game's own lighting
+        // instead of lifting it. The receiver is scaled uniformly (hue and
+        // saturation of the authored texture stay intact, black stays black),
+        // around a typical-bounce reference so average exposure is unchanged:
+        // brightly lit bounce areas gain light, enclosed corners lose it.
+        let luma = vec3f(0.2126,0.7152,0.0722);
+        let strength = uniforms.bounce_gain;
+        let indirectLuma = dot(indirect,luma);
+        let g = strength * indirectLuma / (0.20+indirectLuma);
+        let g0 = strength * 0.06 / 0.26;
+        let fill = 0.45*g/(1.0+g) - 0.45*g0/(1.0+g0);
+        // RT alpha is near-hit coverage; screen alpha is the horizon angle.
+        let contact = select(smoothstep(0.04,0.40,occlusion),smoothstep(0.30,0.85,occlusion),rt);
+        let delta = clamp(1.6*fill - (0.08+0.025*strength)*contact, -0.24, 0.30);
+        // Bounce colour bleeds only through the added light, and only as a
+        // hue-normalised tint so it cannot desaturate or recolour the scene.
+        let tint = clamp(indirect/max(indirectLuma,1e-4), vec3f(0.65), vec3f(1.5));
+        let bleed = mix(vec3f(1.0), tint, (0.10+0.05*strength)*smoothstep(0.0,0.12,max(delta,0.0)));
+        var lit = base.rgb*(1.0+delta)*bleed;
+        // Hue-preserving shoulder instead of per-channel clipping.
+        lit /= max(1.0, max(lit.r, max(lit.g, lit.b)));
+        return vec4f(lit,base.a);
     }
     return vec4f(0);
 }
@@ -940,6 +983,7 @@ fn fs_premultiplied_alpha(in: VertexOutput) -> @location(0) vec4<f32> {
 }
 
 void create_resample_pipeline() {
+  g_resampleUniformEpoch.fetch_add(1, std::memory_order_acq_rel);
   wgpu::ShaderSourceWGSL sourceDescriptor{};
   sourceDescriptor.code = resampleShaderSource;
   const wgpu::ShaderModuleDescriptor moduleDescriptor{
@@ -1054,6 +1098,9 @@ void create_resample_pipeline() {
   g_giTriangles = g_device.CreateBuffer(&triangleBuffer);
 }
 
+wgpu::Buffer gi_node_buffer() noexcept { return g_giNodes; }
+wgpu::Buffer gi_triangle_buffer() noexcept { return g_giTriangles; }
+
 wgpu::BindGroup create_copy_bind_group(const TextureWithSampler& source) {
   const std::array bindGroupEntries{
       wgpu::BindGroupEntry{
@@ -1070,7 +1117,7 @@ wgpu::BindGroup create_copy_bind_group(const TextureWithSampler& source) {
       .entryCount = bindGroupEntries.size(),
       .entries = bindGroupEntries.data(),
   };
-  return g_device.CreateBindGroup(&bindGroupDescriptor);
+  return gfx::get_bind_group(bindGroupDescriptor);
 }
 
 bool gi_irradiance_ready(bool rayTraced) noexcept {
@@ -1110,7 +1157,14 @@ const TextureWithSampler& resample_present_source(const wgpu::CommandEncoder& en
       .screenCenter = screenCenter,
   };
   AURORA_ASSERT(gfx::render_worker::is_worker_thread(), "Present resample queue write must run on the render worker");
-  g_queue.WriteBuffer(buffer, 0, &uniform, sizeof(uniform));
+  {
+    const uint32_t epoch = g_resampleUniformEpoch.load(std::memory_order_relaxed);
+    auto& last = g_resampleUniformCache[(reinterpret_cast<uintptr_t>(buffer.Get()) >> 4) & (ResampleUniformCacheSize - 1)];
+    if (last.epoch != epoch || last.buffer != buffer.Get() || !same_resample_uniform(last.value, uniform)) {
+      g_queue.WriteBuffer(buffer, 0, &uniform, sizeof(uniform));
+      last = ResampleUniformCacheEntry{buffer.Get(), epoch, uniform};
+    }
+  }
   auto nodeBuffer = g_giNodes;
   auto triangleBuffer = g_giTriangles;
   if (bounce == BouncePass::RayGather) {
@@ -1151,7 +1205,7 @@ const TextureWithSampler& resample_present_source(const wgpu::CommandEncoder& en
       .entryCount = bindGroupEntries.size(),
       .entries = bindGroupEntries.data(),
   };
-  const auto bindGroup = g_device.CreateBindGroup(&bindGroupDescriptor);
+  const auto bindGroup = gfx::get_bind_group(bindGroupDescriptor);
 
   const std::array attachments{
       wgpu::RenderPassColorAttachment{
@@ -1592,6 +1646,7 @@ bool initialize(AuroraBackend auroraBackend, bool allowCpu) {
   };
   create_copy_pipeline();
   create_resample_pipeline();
+  post_fx::initialize();
   gpu_prof::initialize();
   resize_swapchain(size.fb_width, size.fb_height, size.native_fb_width, size.native_fb_height, true);
   g_initialized = true;
@@ -1600,7 +1655,10 @@ bool initialize(AuroraBackend auroraBackend, bool allowCpu) {
 
 void shutdown() {
   g_initialized = false;
+  g_resampleUniformEpoch.fetch_add(1, std::memory_order_acq_rel);
+  post_fx::shutdown();
   gfx::gpu_synchronize();
+  scene_fx::shutdown();
   dlss::shutdown();
   gpu_prof::shutdown();
   g_CopyBindGroupLayout = {};

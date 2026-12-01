@@ -748,7 +748,16 @@ std::optional<gfx::ConvertedTexture> load_encoded_replacement(Source&& src) noex
 }
 
 std::optional<gfx::ConvertedTexture> load_file_replacement(const EntryLoadSnapshot& entry) noexcept {
-  return load_encoded_replacement(FileTextureSource{.path = entry.path});
+  auto texture = load_encoded_replacement(FileTextureSource{.path = entry.path});
+  if (texture) {
+    auto materialPath = entry.path;
+    materialPath.replace_filename(io::fs_path_to_string(entry.path.stem()) + "_m.dds");
+    std::error_code ec;
+    if (std::filesystem::exists(materialPath, ec))
+      if (auto material = load_encoded_replacement(FileTextureSource{.path = materialPath}))
+        texture->companion = std::make_shared<gfx::ConvertedTexture>(std::move(*material));
+  }
+  return texture;
 }
 
 std::optional<gfx::ConvertedTexture> load_virtual_replacement(const EntryLoadSnapshot& entry) noexcept {
@@ -1018,6 +1027,8 @@ gfx::TextureHandle create_converted_texture_handle(const EntryLoadSnapshot& entr
                                                   replacement.format, replacement.mips, gfx::InvalidTextureFormat);
   handle->isReplacement = true;
   aurora::gfx::write_texture(*handle, replacement.data);
+  if (replacement.companion && !replacement.companion->data.empty())
+    handle->materialMap = create_converted_texture_handle(entry, *replacement.companion);
   return handle;
 }
 
@@ -1688,6 +1699,10 @@ ReplacementGroup load_replacement_directory(const std::filesystem::path& root, R
     if (is_sidecar_mip(io::fs_path_to_string(path.stem()))) {
       continue;
     }
+    // <name>_m.dds is the material map of <name>.dds, loaded alongside it.
+    if (const auto stem = io::fs_path_to_string(path.stem()); stem.size() > 2 && stem.ends_with("_m")) {
+      continue;
+    }
 
     candidates.push_back({
         .path = path,
@@ -1790,6 +1805,11 @@ StreamingStats process_streaming() noexcept {
 
   StreamingStats stats;
   std::vector<LoadCompletion> deferred;
+  // Publishing a full replacement creates a GPU texture and uploads it on this (producer) thread.
+  // A byte budget alone still allows a dozen uploads in one frame; bound the time as well so a
+  // section that starts the HD pack streaming cannot spike a single frame by several milliseconds.
+  constexpr auto kPublishTimeBudget = std::chrono::microseconds{1000};
+  const auto publishStart = std::chrono::steady_clock::now();
   for (auto& completion : s_readyPublishes) {
     bool selected = false;
     {
@@ -1802,6 +1822,11 @@ StreamingStats process_streaming() noexcept {
     }
     if (!selected || !completion.texture.has_value()) {
       finish_full_load(completion.entry.id);
+      continue;
+    }
+
+    if (stats.publishes != 0 && std::chrono::steady_clock::now() - publishStart >= kPublishTimeBudget) {
+      deferred.push_back(std::move(completion));
       continue;
     }
 

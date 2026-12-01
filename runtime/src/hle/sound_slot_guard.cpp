@@ -12,6 +12,7 @@
 // Called from the translator-inserted GuestEntryHook for 0x8003B950 (projects/r2ve01/recomp.yml translation.entry_hooks).
 
 #include "guest_abi/dispatch.h"
+#include "guest_abi/guest_region.h"
 #include "hle/sound_slot_guard.h"
 #include "memory.h"
 #include "runtime_log.h"
@@ -21,10 +22,9 @@
 namespace {
 
 constexpr uint32_t kGameOverSlot = 5;
-constexpr uint32_t kGameOverMusicId = 1901;
+constexpr uint32_t kGameOverMusicId = 1901;  // music id (stream gover.brstm)
 constexpr uint32_t kGameOverFlags = 2;
 constexpr uint32_t kGameOverRate = 0xBB80;
-constexpr uint32_t kLoadMusic = 0x8003B7F4u;  // fn_8003B7F4(musicId, slot, flags, rate) -> slot
 constexpr uint32_t kEntryStride = 68;
 constexpr uint32_t kEntryStateOffset = 40;
 constexpr uint32_t kEntryHandleOffset = 44;
@@ -43,7 +43,8 @@ void SinSoundSlotGuard(CpuContext* ctx) {
     if (!GuardRd32(slotPtr, slot) || slot != kGameOverSlot) {
         return;
     }
-    if (!GuardRd32(ctx->gpr[13] - 23904u, smallData) || !GuardRd32(smallData + 92u, soundMgr) ||
+    // GM pointer (r13-23904).
+    if (!GuardRd32(MKW_GADDR(804B19A0), smallData) || !GuardRd32(smallData + 92u, soundMgr) ||
         !GuardRd32(soundMgr + 1004u, entries)) {
         return;
     }
@@ -67,7 +68,7 @@ void SinSoundSlotGuard(CpuContext* ctx) {
     ctx->gpr[6] = kGameOverRate;
 
     uint32_t loadedSlot = 0xFFFFFFFFu;
-    InvokeIndirectCpu(kLoadMusic, ctx);
+    InvokeIndirectCpu(MKW_GADDR(8003B7F4), ctx);  // load music into slot
     loadedSlot = ctx->gpr[3];
     *ctx = saved;
 

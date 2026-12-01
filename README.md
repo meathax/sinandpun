@@ -4,16 +4,35 @@ A native PC port of Treasure's Wii rail shooter. Run the original campaign with 
 
 **Windows x64 · Native PowerPC recompilation · In testing · [GPL-3.0](LICENSE)**
 
-[Getting started](#getting-started) · [Features](#features) · [HD textures](#hd-world-textures) · [Enhanced local co-op](#enhanced-local-co-op) · [Controls](#controls) · [Project status](#project-status) · [Building from source](#building-from-source)
+[Getting started](#getting-started) · [Features](#key-features) · [HD textures](#hd-world-textures) · [Enhanced local co-op](#enhanced-local-co-op) · [Controls](#controls) · [Project status](#project-status) · [Building from source](#building-from-source)
 
 <p align="center">
-  <img src="docs/screenshots/gameplay.png" alt="Gameplay in Sin &amp; Punishment: Star Successor Recompiled" width="900">
+  <img src="docs/screenshots/coop-city.jpg" alt="Enhanced co-op: Isa and Kachi fighting together in the city" width="900">
 </p>
 
-> [!IMPORTANT]
-> Bring your own North American Wii copy of **Sin & Punishment: Star Successor** (`R2VE01`). The project does not supply the game disc, extracted game files, or disc keys.
+| Two players, one screen | Co-op under the sea |
+| --- | --- |
+| ![Enhanced co-op in the underwater stage](docs/screenshots/coop-underwater.jpg) | ![Enhanced co-op in the cave](docs/screenshots/coop-cave.jpg) |
+| **City firefight** | **Boss fight** |
+| ![City firefight in 4K](docs/screenshots/city-firefight.jpg) | ![Boss encounter](docs/screenshots/boss-encounter.jpg) |
+| **Underwater assault** | **Sunset battle** |
+| ![Underwater stage in 4K](docs/screenshots/underwater.jpg) | ![Sunset battle in 4K](docs/screenshots/sunset-battle.jpg) |
 
-## Features
+### Key features
+
+- **Native PC port:** statically recompiled from the Wii game, original 60 Hz gameplay intact.
+- **Real two-player co-op:** Player 2 controls Isa or Kachi fully on screen, with a shared 150 HP pool.
+- **Modern aiming:** mouse, dual-stick or gyro, fully remappable.
+- **4K everything:** any internal resolution, FSR, DLSS/DLAA, MSAA, frame generation and VRR.
+- **HD remaster packs:** 292 remastered world and character textures plus a rebuilt 4K HUD, on by default.
+- **Lighting upgrades:** ray-traced bounce light, sun shadows and ambient occlusion, light from every shot and explosion, volumetric light shafts, HD material relief and HD skies.
+- **Any Wii disc format:** ISO, NKit, RVZ, WIA, WBFS, CHD, CISO, GCZ, WDF or an extracted folder, with automatic key search.
+- **RecompLauncher ready:** one-click setup and settings through [RecompLauncher](https://recomplauncher.com/).
+
+> [!IMPORTANT]
+> Bring your own Wii copy of **Sin & Punishment: Star Successor** (North America, `R2VE01`). It includes both the English and Japanese voice tracks. The project does not supply the game disc, extracted game files, or disc keys.
+
+## Feature details
 
 - **Modern aiming.** Use a mouse or right stick to aim while moving with the left stick or WASD. Controllers with a supported motion sensor can use [calibrated gyro aiming](https://github.com/meathax/sinandpun/blob/b67b4cd944c43d2ffefa3d73cbbf686a36e4d1a9/docs/GYRO-AIMING.md).
 - **Remappable controls.** Configure gamepad and keyboard/mouse bindings in-game. The port supports Wii Remote + Nunchuk and Classic Controller input schemes.
@@ -31,6 +50,7 @@ Open **Options → Enhancements** to choose the effects you want.
 - **Bounce lighting.** Screen-space or ray-traced global illumination lets nearby surfaces pick up each other's color. Ray tracing can retain scenery that has moved out of view, so it can still contribute light.
 - **Materials and combat lighting.** Glossy armor catches reflections, shot impacts and explosions briefly light nearby surfaces, and contact shadows ground characters in the scene.
 - **Stage atmosphere.** Moving patterns of light play across underwater surfaces in Stage 2. Distance haze gives the scenery in Stage 5 more depth.
+- **Retro and cinematic screen styles.** CRT Royale adds beam scanlines, an aperture-grille mask, phosphor halation and edge chromatic aberration with no screen curvature or vignette by default. Optional curvature and vignette toggles can be turned on. Cinematic adds radial god rays, drifting underwater/dust particles, anamorphic bloom, film grain and a per-stage colour grade. Both are one final-image pass with a strength slider, and the enhancement presets enable CRT at High and both styles at Ultra.
 - **High-refresh presentation.** On supported NVIDIA hardware, D3D12 frame generation adds intermediate frames for smoother motion, with Reflex to manage latency.
 
 ## 4K HUD
@@ -71,8 +91,8 @@ The pack is on by default. Turn it off in **Options → Graphics → HD world an
 Windows 10 or 11 (64-bit) and a Direct3D 12 or Vulkan-capable GPU are required for the Windows build. See the separate [Linux](https://github.com/meathax/sinandpun/blob/b67b4cd944c43d2ffefa3d73cbbf686a36e4d1a9/docs/LINUX.md) and [macOS](https://github.com/meathax/sinandpun/blob/b67b4cd944c43d2ffefa3d73cbbf686a36e4d1a9/docs/MACOS.md) notes for build and validation status.
 
 1. See [GitHub Releases](https://github.com/meathax/sinandpun/releases) for published builds, or [build it from source](#building-from-source).
-2. Extract the entire Windows ZIP and run `sinandpun.exe`.
-3. Setup finds the game automatically when it sits next to the executable or in a `rom`/`roms` folder. Otherwise choose **Select disc image** for an R2VE01 ISO, WBFS, RVZ, WIA, CHD, CISO, GCZ or CUE/BIN. Setup asks for a key only when the game partition needs one and none nearby unlocks it. For an extracted game, choose **Select extracted folder** and select the parent folder containing both `sys/` and `files/`. Keep that folder in place after setup. It needs no key.
+2. Extract the entire Windows ZIP. Run `sinandpun.exe`.
+3. Setup finds the game automatically when it sits next to the executable or in a `rom`/`roms` folder. Otherwise choose **Select disc image** for an R2VE01 ISO (including NKit), WBFS, RVZ, WIA, CHD, CISO, GCZ, WDF or CUE/BIN. Setup asks for a key only when the game partition needs one and none nearby unlocks it. For an extracted game, choose **Select extracted folder** and select the parent folder containing both `sys/` and `files/`. Keep that folder in place after setup. It needs no key.
 
 Keys are found by content and verified against the disc: a 16-byte key, BootMii `keys.bin`, `otp.bin`, any text containing the key, small dumps, 7z/zip/rar archives of those, or an RVZ of the same disc. Labels and file names do not matter. When nothing matches, setup explains what each file was and why it did not help. WAD channel packages do not supply this game's disc contents.
 

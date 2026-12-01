@@ -224,28 +224,36 @@ PPC_NATIVE_OVERRIDE_VOID(801D8070, GX__CopyDisp_8016fc38, (uint32_t da, uint32_t
 extern "C" void GX__CopyTex_8016fd74(uint32_t da, uint32_t c) {
     // Begin the frame before going inline so a deferred begin reaches the worker first.
     EnsureAuroraFrameActive();
-    GX_SYNC_INLINE();
-    // Match GX FIFO ordering: texture copies observe all prior draws.
-    GXDrawDone();
+    // No join: g_texCopyState is the game thread's mirror (written beside the deferred
+    // GXSetTexCopySrc/Dst), so, like GXCopyDisp, the copy is recorded and runs on the worker in
+    // FIFO order after every prior draw. Destination tracking moves with it onto the worker, the
+    // thread that also retires destinations (GxNotifyGuestRamDmaWrite), so remember/retire keep
+    // their recorded order. Previously every copy stalled the game thread until the worker drained.
     const uint16_t rawSrcLeft = g_texCopyState.srcLeft;
     const uint16_t rawSrcTop = g_texCopyState.srcTop;
     const uint16_t rawSrcWidth = g_texCopyState.srcWidth;
     const uint16_t rawSrcHeight = g_texCopyState.srcHeight;
-
-    // Keep the source in guest EFB coordinates. Aurora maps it to the scaled
-    // EFB exactly once, matching Dolphin's ConvertEFBRectangle path.
-    GXSetTexCopySrc(rawSrcLeft, rawSrcTop, rawSrcWidth, rawSrcHeight);
+    const uint32_t dstBytes = GXGetTexBufferSize(g_texCopyState.dstWidth, g_texCopyState.dstHeight,
+                                                 g_texCopyState.dstFormat, GX_FALSE, 0);
     if (GxCopyLogActive()) RT_LOGF(RT_TAG_GX, "[copylog] CopyTex dst=0x%08X clear=%u src=%u,%u %ux%u dst=%ux%u fmt=%u\n", da, c, rawSrcLeft, rawSrcTop, rawSrcWidth, rawSrcHeight, g_texCopyState.dstWidth, g_texCopyState.dstHeight, g_texCopyState.dstFormat);
     // EFB copies stay GPU-only except probe-sized ones (e.g. the 4x4 lens-flare depth probe),
     // which Aurora reads back asynchronously via efb_ram::schedule and land in guest RAM a frame
     // later. RISK: copies above the probe threshold, or on the offscreen list, are not
     // auto-downloaded, so guest reads see stale RAM; call aurora_flush_efb_copies_to_ram if a
     // copy needs reading back.
-    GXCopyTex(GuestToHostPtr(da), (GXBool)c);
-    RememberEfbCopyDestination(
-        da, GXGetTexBufferSize(g_texCopyState.dstWidth, g_texCopyState.dstHeight,
-                               g_texCopyState.dstFormat, GX_FALSE, 0));
-    GXSetTexCopySrc(rawSrcLeft, rawSrcTop, rawSrcWidth, rawSrcHeight);
+    GxWorker::Run([=] {
+        // Texture copies observe all prior draws through FIFO order alone: the copy is an in-order
+        // aurora FIFO command after them. GXDrawDone's DRAWDONE token is a no-op here (no draw-done
+        // callback is registered), so its only effect was fifo::drain(), blocking this worker until
+        // aurora's command-processor thread emptied its queue on every copy. Keep the flush half.
+        GXFlush();
+        // Keep the source in guest EFB coordinates. Aurora maps it to the scaled
+        // EFB exactly once, matching Dolphin's ConvertEFBRectangle path.
+        GXSetTexCopySrc(rawSrcLeft, rawSrcTop, rawSrcWidth, rawSrcHeight);
+        GXCopyTex(GuestToHostPtr(da), (GXBool)c);
+        RememberEfbCopyDestination(da, dstBytes);
+        GXSetTexCopySrc(rawSrcLeft, rawSrcTop, rawSrcWidth, rawSrcHeight);
+    });
 }
 PPC_NATIVE_OVERRIDE_VOID(801D81B0, GX__CopyTex_8016fd74, (uint32_t da, uint32_t c), (da, c));
 

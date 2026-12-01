@@ -38,11 +38,29 @@ struct SurfaceAcquirer {
   uint64_t lastNativeAcquire = 0;
   unsigned paused = 0;
   bool requested = false, acquiring = false, ready = false, inUse = false, stopping = false;
+  // The last take found no acquired image. Until one arrives, idle encoding waits for readiness
+  // instead of recording a frame that could not be shown.
+  bool missed = false;
   ~SurfaceAcquirer() {
     { std::lock_guard lock{mutex}; stopping=true; cv.notify_all(); }
     if(worker.joinable()) worker.join();
   }
 } surfaceAcquirer;
+
+// Optional re-renders allowed per guest frame (2 = the shipped 2x presentation rate). A slower
+// guest frame must not turn into more optional GPU work.
+constexpr uint32_t kMaxIdleRendersPerGuestFrame = 2;
+constexpr uint32_t kMinIdleRendersPerGuestFrame = 1;
+std::atomic_uint32_t g_idleRendersThisFrame{0};
+std::atomic_bool g_producerPaced = true;
+
+// Uncapped retained-scene capture gating (see capture_allowed()).
+constexpr uint32_t kSceneCaptureMinCooldown = 30;
+constexpr uint32_t kSceneCaptureMaxCooldown = 240;
+constexpr uint32_t kSceneCaptureStableFrames = 240;
+std::atomic_bool g_sceneCaptureAllowed{true};
+std::atomic_uint32_t g_sceneCaptureCleanFrames{0};
+std::atomic_uint32_t g_sceneCaptureCooldownFrames{kSceneCaptureMinCooldown};
 
 void acquire_surface_main() {
   auto& state=surfaceAcquirer;
@@ -91,14 +109,69 @@ bool native_surface_ready() {
   return mode != AURORA_FRAME_RATE_UNCAPPED || !cap ||
       now_nanos() - state.lastNativeAcquire >= 1000000000ull / cap;
 }
-std::optional<SurfaceAcquisition> take_native_surface(bool wait) {
+bool idle_render_active() noexcept {
+  const uint32_t allowance = g_producerPaced.load(std::memory_order_acquire)
+                                 ? kMaxIdleRendersPerGuestFrame
+                                 : kMinIdleRendersPerGuestFrame;
+  if (g_config.startHidden) {
+    // Headless presents into an offscreen target, so there is no display buffer to wait for.
+    return g_idleRendersThisFrame.load(std::memory_order_acquire) < allowance;
+  }
+  auto& state=surfaceAcquirer;
+  std::lock_guard lock{state.mutex};
+  request_surface_locked(state);
+  if (state.paused || state.stopping || !window::is_presentable()) return false;
+  // A missed take means the display queue is behind: wait for the acquisition to finish before
+  // recording another idle frame, so the worker never spins on frames it cannot present.
+  if (state.missed && !state.ready) return false;
+  // Bound optional re-renders per guest frame. Without a bound, a scene that has slipped to 30 Hz
+  // gets twice the idle window and the worker submits twice as many extra scene renders, which
+  // loads the GPU further and locks the game into the slower rate. A paced producer keeps the
+  // shipped 2x presentation; a producer that just missed its retrace gets one re-render, which is
+  // about half the GPU work and lets the game recover to 60 before extra frames resume.
+  if (g_idleRendersThisFrame.load(std::memory_order_acquire) >= allowance) return false;
+  AuroraFrameRateMode mode;
+  uint32_t fixedFps, cap;
+  gx::get_frame_rate(mode, fixedFps, cap);
+  return mode != AURORA_FRAME_RATE_UNCAPPED || !cap || state.lastNativeAcquire == 0 ||
+      now_nanos() - state.lastNativeAcquire >= 1000000000ull / cap;
+}
+void reset_idle_render_count() noexcept {
+  g_idleRendersThisFrame.store(0, std::memory_order_release);
+}
+void note_idle_render() noexcept {
+  g_idleRendersThisFrame.fetch_add(1, std::memory_order_acq_rel);
+}
+std::optional<SurfaceAcquisition> take_native_surface(bool wait, uint32_t timeoutMicros) {
   auto& state=surfaceAcquirer;
   std::unique_lock lock{state.mutex};
-  if(wait && (state.requested || state.acquiring))
-    state.cv.wait(lock,[&]{return state.ready || state.paused || state.stopping;});
-  if(!state.ready || state.paused) return {};
+  const auto ready = [&]{ return state.ready || state.paused || state.stopping; };
+  if(wait && (state.requested || state.acquiring)) {
+    if (timeoutMicros == UINT32_MAX) {
+      state.cv.wait(lock, ready);
+    } else {
+      const auto deadline = std::chrono::steady_clock::now() + std::chrono::microseconds{timeoutMicros};
+      while (!ready()) {
+        // Never hold up queued game work for an extra (idle) frame's display buffer.
+        if (render_worker::work_pending()) {
+          state.missed = true;
+          return {};
+        }
+        const auto now = std::chrono::steady_clock::now();
+        if (now >= deadline) {
+          break;
+        }
+        state.cv.wait_for(lock, std::min<std::chrono::nanoseconds>(deadline - now, std::chrono::microseconds{250}));
+      }
+    }
+  }
+  if(!state.ready || state.paused) {
+    state.missed = true;
+    return {};
+  }
   state.ready=false; state.inUse=true;
-  if (!wait) state.lastNativeAcquire = now_nanos();
+  state.missed=false;
+  state.lastNativeAcquire = now_nanos();
   return std::exchange(state.result,{});
 }
 bool wait_native_surface() {
@@ -154,7 +227,6 @@ uint64_t g_totalPresentCount = 0;
 std::atomic_uint64_t g_scheduleBaseNanos = 0;
 std::atomic_uint64_t g_scheduleIntervalNanos = 0;
 std::atomic_uint64_t g_nativeIntervalNanos = 0;
-std::atomic_bool g_producerPaced = true;
 
 // Display present budget in refresh periods. The cap and the admit threshold absorb frame jitter.
 constexpr double MaxDisplayCredit = 2.0;
@@ -273,6 +345,14 @@ bool display_shows_interpolation(uint64_t intervalNanos) noexcept {
 }
 
 bool producer_paced() noexcept { return g_producerPaced.load(std::memory_order_acquire); }
+
+bool capture_allowed() noexcept {
+  static const bool always = [] {
+    const char* value = std::getenv("SIN_SCENE_CAPTURE_ALWAYS");
+    return value != nullptr && *value != '\0' && *value != '0';
+  }();
+  return always || g_sceneCaptureAllowed.load(std::memory_order_acquire);
+}
 
 uint64_t now_nanos() noexcept {
   return static_cast<uint64_t>(
@@ -518,6 +598,27 @@ bool aurora_display_shows_interpolation() {
 
 void aurora_report_producer_paced(bool paced) {
   aurora::gfx::presentation::g_producerPaced.store(paced, std::memory_order_release);
+  // Retained-scene capture is optional work for the uncapped sub-frames. A frame that missed its
+  // retrace drops it so the next frames get a clean single render; re-enable only after a run of
+  // paced frames, and back off when a retry immediately misses again.
+  using namespace aurora::gfx::presentation;
+  if (!paced) {
+    g_sceneCaptureCleanFrames.store(0, std::memory_order_release);
+    if (g_sceneCaptureAllowed.exchange(false, std::memory_order_acq_rel)) {
+      const uint32_t next = std::min(
+          g_sceneCaptureCooldownFrames.load(std::memory_order_acquire) * 2, kSceneCaptureMaxCooldown);
+      g_sceneCaptureCooldownFrames.store(next, std::memory_order_release);
+    }
+  } else if (!g_sceneCaptureAllowed.load(std::memory_order_acquire)) {
+    if (g_sceneCaptureCleanFrames.fetch_add(1, std::memory_order_acq_rel) + 1 >=
+        g_sceneCaptureCooldownFrames.load(std::memory_order_acquire)) {
+      g_sceneCaptureAllowed.store(true, std::memory_order_release);
+      g_sceneCaptureCleanFrames.store(0, std::memory_order_release);
+    }
+  } else if (g_sceneCaptureCleanFrames.fetch_add(1, std::memory_order_acq_rel) + 1 >=
+             kSceneCaptureStableFrames) {
+    g_sceneCaptureCooldownFrames.store(kSceneCaptureMinCooldown, std::memory_order_release);
+  }
   aurora::gx::report_producer_paced(paced);
 }
 

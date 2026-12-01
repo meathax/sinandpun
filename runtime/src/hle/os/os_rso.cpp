@@ -66,7 +66,8 @@ std::filesystem::path FindImage(int index) {
     char file[32];
     std::snprintf(file, sizeof file, "stg%02d.bin", index);
     // Images generated from the user's disc at import time (disc_import.cpp) come first.
-    std::vector<std::filesystem::path> roots = {RuntimeConfigFile::ApplicationDataDirectory() / "Game" / "modules", "modules",
+    const auto managedGame = RuntimeConfigFile::ApplicationDataDirectory() / "Game";
+    std::vector<std::filesystem::path> roots = {managedGame / "modules", "modules",
                                                 "../modules", "../../build/modules", "build/modules"};
     if (const char* env = std::getenv("SIN_MODULE_DIR")) {
         roots.insert(roots.begin(), env);

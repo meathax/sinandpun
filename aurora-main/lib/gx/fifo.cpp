@@ -1,3 +1,6 @@
+#include <cstdlib>
+#include <cstdio>
+#include <chrono>
 #include "fifo.hpp"
 
 #include "../thread.hpp"
@@ -11,6 +14,10 @@
 #include <mutex>
 
 #include <tracy/Tracy.hpp>
+
+#if defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86)
+#include <immintrin.h>
+#endif
 
 namespace aurora::gx::fifo {
 namespace detail {
@@ -35,6 +42,21 @@ std::atomic<uint64_t> sProcessed{0};
 uint64_t sStreamBase = 0;
 std::mutex sBufferMutex;
 std::atomic<uint32_t> sWorkerWake{0};
+// Set by the processor only around its futex wait, so a publish while it is busy (or spinning)
+// costs a load instead of a locked add plus notify.
+std::atomic<bool> sWorkerWaiting{false};
+// Producers publish after every draw (kDrawBatchSize). Without a spin the processor, which is
+// usually ahead of its producer, slept after each draw and every publish paid a wake syscall and
+// the processor a reschedule. Same budget as the runtime's GX worker idle spin.
+constexpr auto kIdleSpin = std::chrono::microseconds{50};
+
+inline void cpu_relax() noexcept {
+#if defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86)
+  _mm_pause();
+#elif defined(__aarch64__) || defined(_M_ARM64)
+  __asm__ __volatile__("yield");
+#endif
+}
 thread::Thread sWorkerThread;
 std::atomic<DrawDoneCallback> sDrawDoneCallback{nullptr};
 std::atomic<DrawSyncCallback> sDrawSyncCallback{nullptr};
@@ -54,9 +76,19 @@ void dispatch_draw_done() noexcept {
   }
 }
 
-void wake_worker() noexcept {
+void wake_worker_unconditional() noexcept {
   sWorkerWake.fetch_add(1, std::memory_order_release);
   sWorkerWake.notify_all();
+}
+
+// Callers store sPublished first. The fence pairs with the processor's seq_cst store of
+// sWorkerWaiting followed by its seq_cst re-read of sPublished (Dekker): either it sees the new
+// target and does not sleep, or this sees it waiting and wakes it.
+void wake_worker() noexcept {
+  std::atomic_thread_fence(std::memory_order_seq_cst);
+  if (sWorkerWaiting.load(std::memory_order_relaxed)) {
+    wake_worker_unconditional();
+  }
 }
 
 void process_to(uint64_t target, std::memory_order order) noexcept {
@@ -70,7 +102,16 @@ void process_to(uint64_t target, std::memory_order order) noexcept {
                     sStreamBase + detail::sBufferSize);
       const auto start = static_cast<uint32_t>(processed - sStreamBase);
       const auto size = static_cast<uint32_t>(target - processed);
+      static const bool slowLog = [] {
+        const char* v = std::getenv("SIN_GX_SLOW_LOG");
+        return v && *v && *v != '0';
+      }();
+      const auto slowStart = slowLog ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
       result = process(detail::sBufferData + start, size);
+      if (slowLog) {
+        const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - slowStart).count();
+        if (ms > 8.0) std::fprintf(stderr, "[fifo-slow] %u bytes took %.1fms\n", size, ms);
+      }
     }
     AURORA_ASSERT(result.bytesProcessed > 0 && result.bytesProcessed <= target - processed,
                   "FIFO processor made invalid progress: processed {} of {} remaining bytes", result.bytesProcessed,
@@ -92,9 +133,8 @@ void process_to(uint64_t target, std::memory_order order) noexcept {
 }
 
 void worker_main(std::stop_token token) noexcept {
-  std::stop_callback wakeOnStop{token, wake_worker};
+  std::stop_callback wakeOnStop{token, wake_worker_unconditional};
   while (true) {
-    const uint32_t event = sWorkerWake.load(std::memory_order_acquire);
     const uint64_t processed = sProcessed.load(std::memory_order_relaxed);
     const uint64_t published = sPublished.load(std::memory_order_acquire);
     if (published != processed) {
@@ -105,7 +145,28 @@ void worker_main(std::stop_token token) noexcept {
     if (token.stop_requested()) {
       break;
     }
-    sWorkerWake.wait(event, std::memory_order_acquire);
+    // Spin briefly for the next publish before paying for a sleep and wake.
+    const auto spinUntil = std::chrono::steady_clock::now() + kIdleSpin;
+    bool woke = false;
+    do {
+      for (int spin = 0; spin < 64; ++spin) {
+        cpu_relax();
+        if (sPublished.load(std::memory_order_acquire) != processed) {
+          woke = true;
+          break;
+        }
+      }
+    } while (!woke && !token.stop_requested() && std::chrono::steady_clock::now() < spinUntil);
+    if (woke) {
+      continue;
+    }
+
+    const uint32_t event = sWorkerWake.load(std::memory_order_acquire);
+    sWorkerWaiting.store(true, std::memory_order_seq_cst);
+    if (sPublished.load(std::memory_order_seq_cst) == processed && !token.stop_requested()) {
+      sWorkerWake.wait(event, std::memory_order_acquire);
+    }
+    sWorkerWaiting.store(false, std::memory_order_relaxed);
   }
 }
 

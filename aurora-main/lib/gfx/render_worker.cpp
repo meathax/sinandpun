@@ -53,10 +53,10 @@ void profile_item(ItemType type, double ms) {
     double max = 0;
     uint32_t count = 0;
   };
-  static Agg aggs[5];
+  static Agg aggs[6];
   static auto lastLog = std::chrono::steady_clock::now();
   static uint32_t overBudget = 0;
-  auto& agg = aggs[std::min<size_t>(static_cast<size_t>(type), 4)];
+  auto& agg = aggs[std::min<size_t>(static_cast<size_t>(type), 5)];
   agg.sum += ms;
   agg.max = std::max(agg.max, ms);
   ++agg.count;
@@ -68,10 +68,10 @@ void profile_item(ItemType type, double ms) {
     return;
   }
   lastLog = now;
-  static const char* names[] = {"begin", "pass", "end", "sync", "shutdown"};
+  static const char* names[] = {"begin", "pass", "end", "sync", "idle", "shutdown"};
   std::string line = "[render-prof]";
   double total = 0;
-  for (size_t i = 0; i < 5; ++i) {
+  for (size_t i = 0; i < 6; ++i) {
     if (aggs[i].count == 0) {
       continue;
     }
@@ -91,16 +91,16 @@ void worker_main(std::stop_token token) {
   while (true) {
     if(g_retireIdle.exchange(false,std::memory_order_acq_rel)) clear_idle_render();
     bool closed = false;
-    const bool sceneReady = g_idleRender && presentation::native_surface_ready();
-    auto item = g_queue.pop_for(sceneReady ? std::chrono::milliseconds{0} : IdlePumpInterval, closed);
+    const bool sceneActive = g_idleRender && presentation::idle_render_active();
+    auto item = g_queue.pop_for(sceneActive ? std::chrono::milliseconds{0} : IdlePumpInterval, closed);
     if (!item) {
       if (closed || token.stop_requested()) {
         break;
       }
-      if (g_idleRender && presentation::native_surface_ready()) {
+      if (g_idleRender && presentation::idle_render_active()) {
         const auto start = std::chrono::steady_clock::now();
         g_idleRender();
-        if (g_profile) profile_item(ItemType::Shutdown, std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-start).count());
+        if (g_profile) profile_item(ItemType::IdleRender, std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-start).count());
       }
       continue;
     }
@@ -341,6 +341,8 @@ bool newer_frame_pending() noexcept {
   return g_queuedEndFrames.load(std::memory_order_acquire) != 0 ||
          g_producersWaiting.load(std::memory_order_acquire) != 0;
 }
+
+bool work_pending() noexcept { return g_pendingItems.load(std::memory_order_acquire) != 0; }
 
 ProducerWaitScope::ProducerWaitScope() noexcept : m_counted(!is_worker_thread()) {
   if (m_counted) g_producersWaiting.fetch_add(1, std::memory_order_acq_rel);
