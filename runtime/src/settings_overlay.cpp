@@ -16,6 +16,7 @@
 #include "input_bindings.h"
 #include "runtime_config.h"
 #include "runtime_log.h"
+#include "sin_cheats.h"
 #include "system_settings.h"
 #include "wiimote_host.h"
 #include "wiimote/trailer_bot.h"
@@ -987,8 +988,8 @@ const char* KeyBindingName(int scancode) {
 }
 
 // ---- menu state ----------------------------------------------------------------------------------------
-enum Tab { kTabCoop, kTabControls, kTabAudio, kTabDisplay, kTabGraphics, kTabEnhancements, kTabSystem, kTabCount };
-constexpr std::array<const char*, kTabCount> kTabNames = {"Local Co-op", "Controls", "Audio", "Display", "Graphics", "Enhancements", "System"};
+enum Tab { kTabCoop, kTabControls, kTabAudio, kTabDisplay, kTabGraphics, kTabEnhancements, kTabCheats, kTabSystem, kTabCount };
+constexpr std::array<const char*, kTabCount> kTabNames = {"Local Co-op", "Controls", "Audio", "Display", "Graphics", "Enhancements", "Cheats", "System"};
 constexpr int kControlsPageCount = controls_menu::kPageCount + 1;  // + Wii Remote / devices
 constexpr std::array<const char*, kControlsPageCount> kControlsPageNames = {"Gamepad", "Gyro", "Buttons", "Mouse", "Wii Remote"};
 
@@ -1295,6 +1296,7 @@ void ResetCurrentPage() {
         if (g_controlsPage < controls_menu::kPageCount) controls_menu::ResetPage(g_controlsPage);
         else ResetDevicesPage();
         break;
+    case kTabCheats: sin_cheats::ResetAll(); break;
     case kTabSystem: ResetSystemPage(); break;
     default: break;
     }
@@ -1308,6 +1310,7 @@ void ResetEverything() {
     ResetAudioPage();
     controls_menu::ResetAll();
     ResetDevicesPage();
+    sin_cheats::ResetAll();
     ResetSystemPage();
 }
 
@@ -1891,6 +1894,34 @@ void BuildAudioPage(ListView& v) {
     }
 }
 
+void BuildCheatsPage(ListView& v) {
+    // Same set as the Gecko codes Dolphin downloads for R2VE01 (codes.rc24.xyz); see sin_cheats.h.
+    struct Row { uint32_t bit; const char* label; const char* help; };
+    static constexpr Row kRows[] = {
+        {kSinCheatInfiniteHp, "Infinite health", "Your health refills to full every frame. (Dolphin: Infinite HP)"},
+        {kSinCheatInvincible, "Invincible",
+         "Hits never lower your health. (Dolphin: Invincible, extended to every damage path and limited to the players)"},
+        {kSinCheatQuickCharge, "Quick charge + quick launch", "Charge shots are always full and recharge instantly."},
+        {kSinCheatSpeedUp, "Speed up", "Faster player movement. (Dolphin: Speed Up)"},
+    };
+    v.Section("Player");
+    for (const Row& row : kRows) {
+        bool on = SinCheatOn(row.bit);
+        if (v.Toggle(row.label, &on, false, row.help) & kChanged) sin_cheats::Set(row.bit, on);
+    }
+    v.Section("Score");
+    static constexpr uint32_t kSteps[] = {1, 10, 100, 1000};
+    const char* steps[] = {"Off", "+10", "+100", "+1000"};
+    int step = 0;
+    for (int i = 0; i < 4; ++i) {
+        if (SinCheatDestroyedStep() == kSteps[i]) step = i;
+    }
+    if (v.Choice("Destroyed count per kill", &step, steps, 4, 0,
+                 "Adds this many to the Destroyed counter for each enemy. (Dolphin: Add (Amount) to Destroyed)") & kChanged) {
+        sin_cheats::SetDestroyedStep(kSteps[step]);
+    }
+}
+
 void BuildCoopPage(ListView& v) {
     int mode = RuntimeConfigFile::Get().enhancedCoop.value_or(false) ? 1 : 0;
     const char* modes[] = {"Original", "Enhanced"};
@@ -2131,6 +2162,15 @@ void DrawTabIcon(ImDrawList* dl, int tab, ImVec2 c, float s, ImU32 colour, float
         dl->AddCircleFilled(ImVec2(c.x + s * 0.36f, c.y + s * 0.1f), s * 0.06f, col, 10);
         break;
     }
+    case kTabCheats: {
+        const ImVec2 star[10] = {
+            ImVec2(c.x, c.y - s * 0.5f), ImVec2(c.x + s * 0.12f, c.y - s * 0.16f), ImVec2(c.x + s * 0.48f, c.y - s * 0.15f),
+            ImVec2(c.x + s * 0.19f, c.y + s * 0.06f), ImVec2(c.x + s * 0.3f, c.y + s * 0.4f), ImVec2(c.x, c.y + s * 0.2f),
+            ImVec2(c.x - s * 0.3f, c.y + s * 0.4f), ImVec2(c.x - s * 0.19f, c.y + s * 0.06f), ImVec2(c.x - s * 0.48f, c.y - s * 0.15f),
+            ImVec2(c.x - s * 0.12f, c.y - s * 0.16f)};
+        dl->AddPolyline(star, 10, col, ImDrawFlags_Closed, t);
+        break;
+    }
     case kTabSystem: {
         dl->AddCircle(c, s * 0.26f, col, 20, t);
         for (int i = 0; i < 8; ++i) {
@@ -2286,6 +2326,7 @@ void DrawMenu(game_ui::Frame& in, bool interactive) {
     case kTabEnhancements: BuildEnhancementsPage(v); break;
     case kTabAudio: BuildAudioPage(v); break;
     case kTabControls: BuildControlsPage(v); break;
+    case kTabCheats: BuildCheatsPage(v); break;
     case kTabSystem: BuildSystemPage(v); break;
     default: break;
     }

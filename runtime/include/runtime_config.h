@@ -137,6 +137,12 @@ struct RuntimeUserConfig {
     // configs written before per-port bindings keep applying to every port unchanged.
     std::array<std::array<std::optional<std::string>, 12>, 4> controllerPortButtons;
     std::optional<bool> enhancedCoop;
+    // [cheats] (Options > Cheats, runtime/src/hle/sin_cheats.cpp).
+    std::optional<bool> cheatInfiniteHp;
+    std::optional<bool> cheatInvincible;
+    std::optional<bool> cheatQuickCharge;
+    std::optional<bool> cheatSpeedUp;
+    std::optional<int64_t> cheatDestroyedStep;
     std::optional<int64_t> secondRemote;
     std::optional<bool> rumbleEnabled;
     // Shake a motion controller to press the D-pad, like shaking a Wii Remote.
@@ -745,6 +751,11 @@ inline RuntimeUserConfig ParseConfigDocument(const toml::value& document) {
     }
 
     config.enhancedCoop = FindConfigValue<bool>(document, "controller", "enhanced_coop");
+    config.cheatInfiniteHp = FindConfigValue<bool>(document, "cheats", "infinite_hp");
+    config.cheatInvincible = FindConfigValue<bool>(document, "cheats", "invincible");
+    config.cheatQuickCharge = FindConfigValue<bool>(document, "cheats", "quick_charge");
+    config.cheatSpeedUp = FindConfigValue<bool>(document, "cheats", "speed_up");
+    config.cheatDestroyedStep = FindConfigValue<int64_t>(document, "cheats", "destroyed_step");
     config.secondRemote = FindConfigValue<int64_t>(document, "controller", "second_remote");
     config.rumbleEnabled = FindConfigValue<bool>(document, "controller", "rumble");
     config.motionTrick = FindConfigValue<bool>(document, "controller", "motion_trick");
