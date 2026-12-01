@@ -328,8 +328,46 @@ public sealed class InferredGuestFunctionAbiProvider : IGuestFunctionAbiProvider
         return resolved != UnresolvedTarget;
     }
 
+    /// <summary>
+    /// Recognises the far-jump stub tools/rso_link.py emits for module calls beyond REL24 range:
+    /// <c>lis r0,hi; ori r0,r0,lo; mtctr r0; bctr</c>. The stub is a pure tail jump, so callers
+    /// must see the target's ABI (e.g. a paired-single f1 return from PSVECSquareDistance that
+    /// needs scalar normalisation after the call); the stub's own IR ends in an opaque bctr.
+    /// </summary>
+    internal static bool TryDecodeFarJumpStub(ProgramImage image, uint entryPoint, out uint target)
+    {
+        target = 0;
+        if (!image.Contains(entryPoint, 16))
+        {
+            return false;
+        }
+
+        var offset = image.GetOffset(entryPoint, 16);
+        uint Word(int i) => System.Buffers.Binary.BinaryPrimitives.ReadUInt32BigEndian(
+            image.Memory.AsSpan(offset + i * 4, 4));
+        var lis = Word(0);
+        var ori = Word(1);
+        if ((lis & 0xFFFF0000u) != 0x3C000000u ||   // lis r0, hi
+            (ori & 0xFFFF0000u) != 0x60000000u ||   // ori r0, r0, lo
+            Word(2) != 0x7C0903A6u ||               // mtctr r0
+            Word(3) != 0x4E800420u)                 // bctr
+        {
+            return false;
+        }
+
+        target = ((lis & 0xFFFFu) << 16) | (ori & 0xFFFFu);
+        return target != entryPoint;
+    }
+
     private GuestFunctionAbi Analyze(uint entryPoint)
     {
+        if (TryDecodeFarJumpStub(_image, entryPoint, out var stubTarget) &&
+            _image.UsedRange.Contains(stubTarget) &&
+            TryGetGuestFunctionAbi(FunctionTargetName(stubTarget), out var stubTargetAbi))
+        {
+            return stubTargetAbi;
+        }
+
         IrFunction? canonical = null;
         var hasCanonical = _canonicalIr?.TryGet(entryPoint, out canonical!) == true;
         var linear = hasCanonical ? canonical! : BuildLinearIr(entryPoint);
