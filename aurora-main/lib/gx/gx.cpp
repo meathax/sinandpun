@@ -755,8 +755,13 @@ GXBindGroups build_bind_groups(const ShaderInfo& info) noexcept {
   // Using C WGPU types instead of C++ wrappers to avoid destructor overhead
   std::array<WGPUBindGroupEntry, MaxTextures * 2 + 1> textureEntries{};
   WGPUTextureView material = sFlatMaterialView.Get();
+  // The shader samples the material map with the UVs of the first sampled texture only (build_shader_source),
+  // so a map belonging to a later slot (behind a lightmap or detail layer) must not be bound here.
+  bool materialSlotSeen = false;
   for (u32 i = 0; i < MaxTextures; ++i) {
     const auto& tex = g_gxState.textures[i];
+    const bool materialSlot = info.sampledTextures[i] && !materialSlotSeen;
+    materialSlotSeen |= info.sampledTextures[i];
     WGPUBindGroupEntry& textureEntry = textureEntries[i * 2];
     WGPUBindGroupEntry& samplerEntry = textureEntries[i * 2 + 1];
     textureEntry.binding = i * 2;
@@ -764,8 +769,7 @@ GXBindGroups build_bind_groups(const ShaderInfo& info) noexcept {
     if (tex && (info.sampledTextures[i] || info.sampledIndTextures[i])) {
       textureEntry.textureView = tex.ref->sampleTextureView.Get();
       samplerEntry.sampler = gfx::sampler_ref(tex.get_descriptor()).Get();
-      if (material == sFlatMaterialView.Get() && info.sampledTextures[i] && tex.ref->materialMap &&
-          s_materialMaps.load(std::memory_order_relaxed))
+      if (materialSlot && tex.ref->materialMap && s_materialMaps.load(std::memory_order_relaxed))
         material = tex.ref->materialMap->sampleTextureView.Get();
     } else {
       textureEntry.textureView = sEmptyTextureView.Get();

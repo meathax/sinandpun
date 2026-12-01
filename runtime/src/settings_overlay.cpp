@@ -398,8 +398,9 @@ void ApplyUpscaler() {
     ApplyHdHud(g_hdHud);
     ApplyHdWorld(g_hdWorld);
     aurora_set_enhanced_bloom(g_sceneGlow.load(std::memory_order_relaxed) && g_enhancementsEnabled && g_enhancedBloom);
-    aurora_set_post_fx(static_cast<uint32_t>(g_postFxMode), g_postFxIntensity / 100.0f, g_postFxCurvature,
-                       g_postFxVignette);
+    // Screen style sits under the Enhancements master switch like every other live row on that page.
+    aurora_set_post_fx(g_enhancementsEnabled ? static_cast<uint32_t>(g_postFxMode) : 0u, g_postFxIntensity / 100.0f,
+                       g_postFxCurvature, g_postFxVignette);
     const bool fsr = g_enhancementsEnabled && (g_upscaler == kUpscalerFsr1 || g_upscaler == kUpscalerTemporal);
     const bool dlss = g_enhancementsEnabled && g_upscaler == kUpscalerDlss;
     float factor = fsr ? RuntimeConfigFile::kFsrQualities[static_cast<size_t>(g_fsrQuality)].factor : 1.0f;
@@ -854,10 +855,13 @@ bool GraphicsDraftDirty() {
 }
 
 void ApplyGraphicsDraft() {
-    const GraphicsState next = g_graphicsDraft;
+    GraphicsState next = g_graphicsDraft;
     if (!GraphicsDraftDirty()) {
         return;
     }
+    // Keep saves g_pendingGraphics: store what will actually run (6x/8x is capped to 4x above 60 FPS),
+    // not the uncapped request.
+    next.display = NormalizeDisplay(next.display);
     g_revertBase = CurrentGraphicsState();
     g_pendingGraphics = next;
     g_revertDeadline = Clock::now() + kRevertTime;
@@ -1108,6 +1112,9 @@ void ResetDisplayPage() {
     aurora_set_resampler(SAMPLER_BILINEAR);
     g_showFps = true;
     RuntimeConfigFile::SetShowFps(true);
+    // ApplyAndPersistDisplay took its draft snapshot before the VRR, filter and overlay rows were reset;
+    // without this the page keeps showing the old values as a pending change that Apply would bring back.
+    g_graphicsDraft = CurrentGraphicsState();
 }
 
 void ResetGraphicsPage() {
@@ -1153,20 +1160,21 @@ void ResetEnhancementsPage() {
     g_globalIllumination = false;
     g_rayTracedGi = false;
     g_retainCulledGi = false;
-    g_strongBounce = true;
+    // Defaults equal the Medium enhancement preset (same values as the runtime_config.h fallbacks).
+    g_strongBounce = false;
     g_projectedCaustics = false;
-    g_surfaceHighlights = false;
+    g_surfaceHighlights = true;
     g_probeMaterials = false;
-    g_combatLight = false;
+    g_combatLight = true;
     g_contactShadow = false;
     g_rtShadows = false;
-    g_materialMaps = false;
+    g_materialMaps = true;
     g_rtAmbientOcclusion = false;
-    g_dynamicLights = false;
+    g_dynamicLights = true;
     g_volumetricLighting = false;
-    g_stageAtmosphere = false;
-    g_pixelLighting = false;
-    g_enhancedBloom = false;
+    g_stageAtmosphere = true;
+    g_pixelLighting = true;
+    g_enhancedBloom = true;
     g_postFxMode = 0;
     g_postFxIntensity = 65.0f;
     g_postFxCurvature = false;
@@ -1185,39 +1193,39 @@ void ResetEnhancementsPage() {
     userConfig.globalIllumination = false;
     userConfig.rayTracedGi = false;
     userConfig.retainCulledGi = false;
-    userConfig.strongBounce = true;
+    userConfig.strongBounce = false;
     RuntimeConfigFile::WriteSetting("video", "ambient_occlusion", "false");
     RuntimeConfigFile::WriteSetting("video", "global_illumination", "false");
     RuntimeConfigFile::WriteSetting("video", "ray_traced_gi", "false");
     RuntimeConfigFile::WriteSetting("video", "retain_culled_gi", "false");
-    RuntimeConfigFile::WriteSetting("video", "strong_bounce", "true");
+    RuntimeConfigFile::WriteSetting("video", "strong_bounce", "false");
     userConfig.projectedCaustics = false;
-    userConfig.surfaceHighlights = false;
+    userConfig.surfaceHighlights = true;
     userConfig.probeMaterials = false;
-    userConfig.combatLight = false;
+    userConfig.combatLight = true;
     userConfig.contactShadow = false;
     userConfig.rtShadows = false;
-    userConfig.materialMaps = false;
+    userConfig.materialMaps = true;
     userConfig.rtAmbientOcclusion = false;
-    userConfig.dynamicLights = false;
+    userConfig.dynamicLights = true;
     userConfig.volumetricLighting = false;
-    userConfig.stageAtmosphere = false;
+    userConfig.stageAtmosphere = true;
     RuntimeConfigFile::WriteSetting("video", "projected_caustics", "false");
-    RuntimeConfigFile::WriteSetting("video", "surface_highlights", "false");
+    RuntimeConfigFile::WriteSetting("video", "surface_highlights", "true");
     RuntimeConfigFile::WriteSetting("video", "probe_materials", "false");
-    RuntimeConfigFile::WriteSetting("video", "combat_light", "false");
+    RuntimeConfigFile::WriteSetting("video", "combat_light", "true");
     RuntimeConfigFile::WriteSetting("video", "contact_shadow", "false");
     RuntimeConfigFile::WriteSetting("video", "rt_shadows", "false");
-    RuntimeConfigFile::WriteSetting("video", "material_maps", "false");
+    RuntimeConfigFile::WriteSetting("video", "material_maps", "true");
     RuntimeConfigFile::WriteSetting("video", "rt_ambient_occlusion", "false");
-    RuntimeConfigFile::WriteSetting("video", "dynamic_lights", "false");
+    RuntimeConfigFile::WriteSetting("video", "dynamic_lights", "true");
     RuntimeConfigFile::WriteSetting("video", "volumetric_lighting", "false");
-    RuntimeConfigFile::WriteSetting("video", "stage_atmosphere", "false");
-    userConfig.pixelLighting = false;
-    RuntimeConfigFile::WriteSetting("video", "per_pixel_lighting", "false");
-    userConfig.enhancedBloom = false;
+    RuntimeConfigFile::WriteSetting("video", "stage_atmosphere", "true");
+    userConfig.pixelLighting = true;
+    RuntimeConfigFile::WriteSetting("video", "per_pixel_lighting", "true");
+    userConfig.enhancedBloom = true;
     RuntimeConfigFile::WriteSetting("video", "enhancements_enabled", "true");
-    RuntimeConfigFile::WriteSetting("video", "enhanced_bloom", "false");
+    RuntimeConfigFile::WriteSetting("video", "enhanced_bloom", "true");
     userConfig.postFxMode = 0;
     userConfig.postFxIntensity = 65.0f;
     userConfig.postFxCurvature = false;
@@ -1647,7 +1655,7 @@ void BuildEnhancementsPage(ListView& v) {
         });
     }
     v.Toggle("Enable enhancements", &g_graphicsDraft.enhancementsEnabled, true,
-             "Lighting, bloom and upscaling switch on Apply. Texture packs, MSAA and anisotropic filtering use this setting at launch.");
+             "Lighting, bloom, screen style and upscaling switch on Apply. Texture packs, MSAA and anisotropic filtering use this setting at launch.");
     v.Toggle("Ambient occlusion", &g_graphicsDraft.ambientOcclusion, false,
              "Uses scene depth to shade nearby surface intersections before HUD composition.",
              g_graphicsDraft.enhancementsEnabled ? 0u : game_ui::kRowDisabled);
@@ -1660,60 +1668,62 @@ void BuildEnhancementsPage(ListView& v) {
     v.Toggle("Retain culled scenery for RTGI", &g_graphicsDraft.retainCulledGi, false,
              "Keeps recently seen scenery in the ray tracer after it moves outside the view.",
              g_graphicsDraft.enhancementsEnabled && g_graphicsDraft.rayTracedGi ? 0u : game_ui::kRowDisabled);
-    v.Toggle("Dramatic bounce lighting", &g_graphicsDraft.strongBounce, true,
+    v.Toggle("Dramatic bounce lighting", &g_graphicsDraft.strongBounce, false,
              "Boosts reflected light and color bleed. Off uses a restrained bounce.",
              g_graphicsDraft.enhancementsEnabled && (g_graphicsDraft.globalIllumination || g_graphicsDraft.rayTracedGi)
                  ? 0u : game_ui::kRowDisabled);
     v.Toggle("Projected caustics", &g_graphicsDraft.projectedCaustics, false,
              "Projects moving water-light patterns onto opaque, fogged Stage 2 surfaces.",
              g_graphicsDraft.enhancementsEnabled ? 0u : game_ui::kRowDisabled);
-    v.Toggle("Surface highlights", &g_graphicsDraft.surfaceHighlights, false,
+    v.Toggle("Surface highlights", &g_graphicsDraft.surfaceHighlights, true,
              "Adds a soft highlight to eligible opaque materials using the original scene lights.",
              g_graphicsDraft.enhancementsEnabled ? 0u : game_ui::kRowDisabled);
     v.Toggle("Material reflections", &g_graphicsDraft.probeMaterials, false,
              "Adds a subtle sheen to lit paint and stronger reflections to authored glossy surfaces.",
              g_graphicsDraft.enhancementsEnabled ? 0u : game_ui::kRowDisabled);
-    v.Toggle("Combat lighting", &g_graphicsDraft.combatLight, false,
+    v.Toggle("Combat lighting", &g_graphicsDraft.combatLight, true,
              "Adds brief local light to shot impacts, charged hits and explosions.",
              g_graphicsDraft.enhancementsEnabled ? 0u : game_ui::kRowDisabled);
     v.Toggle("Actor contact shadows", &g_graphicsDraft.contactShadow, false,
              "Softens contact with the ground beneath one active actor shadow.",
              g_graphicsDraft.enhancementsEnabled ? 0u : game_ui::kRowDisabled);
-    v.Toggle("Ray-traced sun shadows", &g_graphicsDraft.rtShadows, true,
+    v.Toggle("Ray-traced sun shadows", &g_graphicsDraft.rtShadows, false,
              "Traces shadows from the stage's main light through the 3D scene, including scenery outside the view.",
              g_graphicsDraft.enhancementsEnabled ? 0u : game_ui::kRowDisabled);
     v.Toggle("HD material detail", &g_graphicsDraft.materialMaps, true,
              "Normal, gloss and cavity maps for the HD world textures: surfaces catch light with real relief.",
              g_graphicsDraft.enhancementsEnabled ? 0u : game_ui::kRowDisabled);
-    v.Toggle("Ray-traced ambient occlusion", &g_graphicsDraft.rtAmbientOcclusion, true,
+    v.Toggle("Ray-traced ambient occlusion", &g_graphicsDraft.rtAmbientOcclusion, false,
              "Darkens creases, corners and contact areas by tracing short rays against the scene geometry.",
              g_graphicsDraft.enhancementsEnabled ? 0u : game_ui::kRowDisabled);
     v.Toggle("Dynamic projectile lighting", &g_graphicsDraft.dynamicLights, true,
              "Shots, lasers, muzzle flashes and explosions cast coloured light on nearby surfaces.",
              g_graphicsDraft.enhancementsEnabled ? 0u : game_ui::kRowDisabled);
-    v.Toggle("Volumetric lighting", &g_graphicsDraft.volumetricLighting, true,
+    v.Toggle("Volumetric lighting", &g_graphicsDraft.volumetricLighting, false,
              "Light scatters through the stage atmosphere: shadowed sun shafts and glowing haze around shots and blasts.",
              g_graphicsDraft.enhancementsEnabled ? 0u : game_ui::kRowDisabled);
-    v.Toggle("Stage atmosphere", &g_graphicsDraft.stageAtmosphere, false,
+    v.Toggle("Stage atmosphere", &g_graphicsDraft.stageAtmosphere, true,
              "Adds wavelength-dependent underwater absorption in Stage 2 and distance haze in Stage 5 using the original fog palette.",
              g_graphicsDraft.enhancementsEnabled ? 0u : game_ui::kRowDisabled);
-    v.Toggle("Per-pixel material lighting", &g_graphicsDraft.pixelLighting, false,
+    v.Toggle("Per-pixel material lighting", &g_graphicsDraft.pixelLighting, true,
              "Evaluates authored lights across opaque surfaces with compatible materials and normals.",
              g_graphicsDraft.enhancementsEnabled ? 0u : game_ui::kRowDisabled);
-    v.Toggle("Enhanced bloom", &g_graphicsDraft.enhancedBloom, false,
+    v.Toggle("Enhanced bloom", &g_graphicsDraft.enhancedBloom, true,
              "Adds a soft halo to bright scene details when Scene glow and blur is enabled in Graphics.",
              g_graphicsDraft.sceneGlow && g_graphicsDraft.enhancementsEnabled ? 0u : game_ui::kRowDisabled);
     static constexpr const char* kPostFxLabels[] = {"Off", "CRT Royale", "Cinematic", "CRT + Cinematic"};
     int postFxIndex = std::clamp(g_graphicsDraft.postFxMode, 0, 3);
     if (v.Choice("Screen style", &postFxIndex, kPostFxLabels, 4, 0,
                  "Final-image style pass. CRT Royale adds beam scanlines, an aperture-grille mask and phosphor halation (no curvature or vignette). Cinematic adds god rays, atmosphere particles, anamorphic bloom and film grain.",
-                 0, "Off") & kChanged) {
+                 g_graphicsDraft.enhancementsEnabled ? 0u : game_ui::kRowDisabled, "Off") & kChanged) {
         g_graphicsDraft.postFxMode = postFxIndex;
     }
     if (v.Slider("Screen style strength", &g_graphicsDraft.postFxIntensity, 0.0f, 100.0f, 5.0f, "%.0f%%", 65.0f,
-                 "Strength of the screen style pass.", 0, "65%") & kChanged) {
+                 "Strength of the screen style pass.",
+                 g_graphicsDraft.enhancementsEnabled && g_graphicsDraft.postFxMode != 0 ? 0u : game_ui::kRowDisabled,
+                 "65%") & kChanged) {
     }
-    const bool crtSelected = (g_graphicsDraft.postFxMode & 1) != 0;
+    const bool crtSelected = g_graphicsDraft.enhancementsEnabled && (g_graphicsDraft.postFxMode & 1) != 0;
     v.Toggle("CRT screen curvature", &g_graphicsDraft.postFxCurvature, false,
              "Optional tube-glass warp. Off keeps the image perfectly flat (recommended for pixel art).",
              crtSelected ? 0u : game_ui::kRowDisabled);

@@ -14,6 +14,9 @@
 #include <vector>
 
 static std::atomic<bool> s_shadows{false}, s_ao{false}, s_lights{false}, s_volumetrics{false};
+// Set when the pipelines cannot be built: the GX thread must then stop hiding the game's blob shadows
+// and recording geometry for effects that will never draw.
+static std::atomic<bool> s_unavailable{false};
 extern "C" void aurora_set_rt_shadows(bool enabled) { s_shadows.store(enabled); }
 extern "C" void aurora_set_rt_ambient_occlusion(bool enabled) { s_ao.store(enabled); }
 extern "C" void aurora_set_dynamic_lights(bool enabled) { s_lights.store(enabled); }
@@ -516,7 +519,10 @@ bool build() {
                               wgpu::TextureUsage::TextureBinding | wgpu::TextureUsage::StorageBinding, "Scene FX empty volume");
   g.failed = !g.trace || !g.filter || !g.composite || !g.inject || !g.integrate;
   g.built = !g.failed;
-  if (g.failed) Log.error("Scene FX pipelines failed to build; effects disabled");
+  if (g.failed) {
+    s_unavailable.store(true, std::memory_order_relaxed);
+    Log.error("Scene FX pipelines failed to build; effects disabled");
+  }
   return g.built;
 }
 
@@ -539,10 +545,11 @@ void fullscreen(const wgpu::CommandEncoder& encoder, const wgpu::RenderPipeline&
 }
 } // namespace
 
-bool shadows_enabled() noexcept { return s_shadows.load(std::memory_order_relaxed); }
-bool ambient_occlusion_enabled() noexcept { return s_ao.load(std::memory_order_relaxed); }
-bool lights_enabled() noexcept { return s_lights.load(std::memory_order_relaxed); }
-bool volumetrics_enabled() noexcept { return s_volumetrics.load(std::memory_order_relaxed); }
+static bool available() noexcept { return !s_unavailable.load(std::memory_order_relaxed); }
+bool shadows_enabled() noexcept { return s_shadows.load(std::memory_order_relaxed) && available(); }
+bool ambient_occlusion_enabled() noexcept { return s_ao.load(std::memory_order_relaxed) && available(); }
+bool lights_enabled() noexcept { return s_lights.load(std::memory_order_relaxed) && available(); }
+bool volumetrics_enabled() noexcept { return s_volumetrics.load(std::memory_order_relaxed) && available(); }
 bool needs_geometry() noexcept { return shadows_enabled() || ambient_occlusion_enabled() || volumetrics_enabled(); }
 bool any_enabled() noexcept { return needs_geometry() || lights_enabled(); }
 
@@ -640,9 +647,10 @@ const TextureWithSampler& apply(const wgpu::CommandEncoder& encoder, const Textu
                         std::min(triangles.size_bytes(), sizeof(rtgi::Triangle) * rtgi::TriangleLimit));
   }
   if (!haveBvh) {
-    // An empty tree: node 0 escapes immediately.
+    // An empty tree: node 0 escapes immediately. Replays never trace, and their queue write would land ahead
+    // of the next native frame's still-unsubmitted trace and blank its BVH for a frame.
     static const rtgi::Node empty{.escape = 0, .leaf = 0};
-    g_queue.WriteBuffer(g.nodes, 0, &empty, sizeof(empty));
+    if (!replay) g_queue.WriteBuffer(g.nodes, 0, &empty, sizeof(empty));
     nodeBuffer = g.nodes;
     triangleBuffer = g.triangles;
   }
@@ -731,5 +739,8 @@ const TextureWithSampler& apply(const wgpu::CommandEncoder& encoder, const Textu
   return g.output;
 }
 
-void shutdown() noexcept { g = {}; }
+void shutdown() noexcept {
+  g = {};
+  s_unavailable.store(false, std::memory_order_relaxed);
+}
 } // namespace aurora::webgpu::scene_fx

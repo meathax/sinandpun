@@ -1963,7 +1963,8 @@ fn material_normal(n: vec3f, p: vec3f, uv: vec2f, m: vec4f, strength: f32) -> ve
     let t = dp2perp*du1.x + dp1perp*du2.x;
     let b = dp2perp*du1.y + dp1perp*du2.y;
     let scale = inverseSqrt(max(max(dot(t,t), dot(b,b)), 1e-30));
-    let xy = (m.rg*2.0-1.0)*strength;
+    // 128 is the flat normal, so the 1x1 fallback map (and a disabled option) leaves the normal untouched.
+    let xy = (m.rg*255.0-128.0)/127.0*strength;
     let nt = vec3f(xy, sqrt(max(1.0-dot(xy,xy), 0.0)));
     let r = t*scale*nt.x + b*scale*nt.y + n*nt.z;
     return r*inverseSqrt(max(dot(r,r),1e-20));
@@ -2016,7 +2017,9 @@ fn relief_shade(p: vec3f, uv: vec2f, m: vec4f) -> f32 {
     let t = dp2perp*du1.x + dp1perp*du2.x;
     let b = dp2perp*du1.y + dp1perp*du2.y;
     let scale = inverseSqrt(max(max(dot(t,t), dot(b,b)), 1e-30));
-    let xy = m.rg*2.0-1.0;
+    // 128 is the flat normal: with no material map (or the option off) relief is exactly 1.0, so unlit
+    // scenery keeps its original pixel values.
+    let xy = (m.rg*255.0-128.0)/127.0;
     let nt = vec3f(xy, sqrt(max(1.0-dot(xy,xy), 0.0)));
     let r = t*scale*nt.x + b*scale*nt.y + n*nt.z;
     let nm = r*inverseSqrt(max(dot(r,r),1e-20));

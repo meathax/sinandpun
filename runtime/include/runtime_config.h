@@ -1726,31 +1726,33 @@ inline bool ShowFps(bool fallback = true) {
     return Get().showFps.value_or(fallback);
 }
 
+// Fallbacks below equal the Medium enhancement preset (settings_overlay.cpp VisitEnhancementPreset tier 1),
+// so an untouched config shows Medium, and Reset page returns to it.
 inline bool EnhancementsEnabled() { return Get().enhancementsEnabled.value_or(true); }
 inline bool SharpeningEnabled() { return Get().sharpeningEnabled.value_or(true); }
 inline bool AmbientOcclusion() { return Get().ambientOcclusion.value_or(false); }
 inline bool GlobalIllumination() { return Get().globalIllumination.value_or(false); }
 inline bool RayTracedGi() { return Get().rayTracedGi.value_or(false); }
 inline bool RetainCulledGi() { return Get().retainCulledGi.value_or(false); }
-inline bool StrongBounce() { return Get().strongBounce.value_or(true); }
+inline bool StrongBounce() { return Get().strongBounce.value_or(false); }
 inline bool ProjectedCaustics() { return Get().projectedCaustics.value_or(false); }
-inline bool SurfaceHighlights() { return Get().surfaceHighlights.value_or(false); }
+inline bool SurfaceHighlights() { return Get().surfaceHighlights.value_or(true); }
 inline bool ProbeMaterials() { return Get().probeMaterials.value_or(false); }
-inline bool CombatLight() { return Get().combatLight.value_or(false); }
+inline bool CombatLight() { return Get().combatLight.value_or(true); }
 inline bool ContactShadow() { return Get().contactShadow.value_or(false); }
-inline bool RtShadows() { return Get().rtShadows.value_or(true); }
+inline bool RtShadows() { return Get().rtShadows.value_or(false); }
 inline bool MaterialMaps() { return Get().materialMaps.value_or(true); }
-inline bool RtAmbientOcclusion() { return Get().rtAmbientOcclusion.value_or(true); }
+inline bool RtAmbientOcclusion() { return Get().rtAmbientOcclusion.value_or(false); }
 inline bool DynamicLights() { return Get().dynamicLights.value_or(true); }
-inline bool VolumetricLighting() { return Get().volumetricLighting.value_or(true); }
-inline bool StageAtmosphere() { return Get().stageAtmosphere.value_or(false); }
-inline bool PixelLighting() { return Get().pixelLighting.value_or(false); }
+inline bool VolumetricLighting() { return Get().volumetricLighting.value_or(false); }
+inline bool StageAtmosphere() { return Get().stageAtmosphere.value_or(true); }
+inline bool PixelLighting() { return Get().pixelLighting.value_or(true); }
 // Built-in high-resolution HUD/GUI textures from hd_hud/ beside the executable (default on).
 inline bool HdHud() { return Get().hdHud.value_or(true); }
 // Built-in HD environment, object and character textures from hd_world/ beside the executable (default on).
 inline bool HdWorld() { return Get().hdWorld.value_or(true); }
 inline bool SceneGlow() { return Get().sceneGlow.value_or(true); }
-inline bool EnhancedBloom() { return Get().enhancedBloom.value_or(false); }
+inline bool EnhancedBloom() { return Get().enhancedBloom.value_or(true); }
 inline uint32_t PostFxMode() { return Get().postFxMode.value_or(0); }
 inline float PostFxIntensity() { return Get().postFxIntensity.value_or(65.f); }
 inline bool PostFxCurvature() { return Get().postFxCurvature.value_or(false); }
