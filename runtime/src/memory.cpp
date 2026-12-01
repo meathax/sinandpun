@@ -773,7 +773,11 @@ void MemoryInline::WriteFloat64Slow(uint32_t addr, double val) {
     std::memcpy(&bits, &val, sizeof(bits));
 
     if (IsGpuFifoAddress(addr)) {
-        GX_HLE_FIFO_WriteFloat(static_cast<float>(val));
+        // stfd to the gather pipe pushes all eight stored bytes, high word first (as Write64
+        // above). Narrowing to a float pushed four bytes of a different value and desynced the
+        // command stream.
+        GX_HLE_FIFO_Write32(static_cast<uint32_t>(bits >> 32));
+        GX_HLE_FIFO_Write32(static_cast<uint32_t>(bits));
         return;
     }
     if (IsMmioAddress(addr)) {

@@ -352,8 +352,15 @@ static HashType velocity_topology(const ShaderConfig& config, GXPrimitive prim,
     unsigned bytes = a.attrType == GX_INDEX8 ? 1 : a.attrType == GX_INDEX16 ? 2 : 0;
     if (attr == GX_VA_TEX0 && a.attrType == GX_DIRECT)
       bytes = a.cnt * (a.compType == GX_F32 ? 4 : a.compType == GX_S16 || a.compType == GX_U16 ? 2 : 1);
-    if (bytes) for (unsigned i = 0; i < count; ++i)
-      hash.update(vertices + size_t(i) * config.vtxStride + a.offset, bytes);
+    if (!bytes) continue;
+    // Gather the per-vertex slices and hash them in one update: the same byte stream (and
+    // digest) as one streaming update per vertex, without that call's fixed cost per vertex.
+    thread_local std::vector<uint8_t> slices;
+    slices.resize(size_t(count) * bytes);
+    uint8_t* out = slices.data();
+    for (unsigned i = 0; i < count; ++i, out += bytes)
+      std::memcpy(out, vertices + size_t(i) * config.vtxStride + a.offset, bytes);
+    hash.update(slices.data(), slices.size());
   }
   return hash.digest();
 }

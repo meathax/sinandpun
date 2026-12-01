@@ -3,6 +3,7 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <new>
 #include <type_traits>
 #include <utility>
@@ -19,6 +20,11 @@ extern std::atomic<bool> g_active;
 extern constinit thread_local bool t_onWorker;
 extern constinit thread_local int t_inlineDepth;
 extern bool g_fifoPending;
+// Game-thread gather-pipe staging: consecutive writes as one big-endian byte run, handed to the
+// worker as a single burst record when full or before any other recorded command.
+inline constexpr size_t kFifoStageBytes = 8 * 1024;
+extern uint8_t g_fifoStage[kFifoStageBytes];
+extern size_t g_fifoUsed;
 
 void* Reserve(size_t payloadSize, void (*run)(void*));
 void Commit();
@@ -66,9 +72,31 @@ void Run(F&& fn) {
     }
 }
 
-// Gather-pipe writes, coalesced into one record per run of consecutive writes and replayed
-// with their original sizes.
-void FifoWrite(uint32_t value, uint32_t sizeBytes);
+// Gather-pipe writes, coalesced into one byte run per stretch of consecutive writes and replayed
+// through the burst path (byte-for-byte equivalent to the sized writes). Inline: every vertex
+// word the guest stores to the gather pipe comes through here.
+inline void FifoWrite(uint32_t value, uint32_t sizeBytes) {
+    // Same widths the direct path pushes: 0 means a full word, wider requests clamp to one word.
+    const uint32_t count = (sizeBytes == 0 || sizeBytes > 4) ? 4u : sizeBytes;
+    if (detail::g_fifoUsed + 4u > detail::kFifoStageBytes) [[unlikely]] {
+        detail::FlushFifo();
+    }
+    uint8_t* out = detail::g_fifoStage + detail::g_fifoUsed;
+    if (count == 4) {
+        const uint32_t be = __builtin_bswap32(value);
+        std::memcpy(out, &be, sizeof(be));
+    } else if (count == 2) {
+        const uint16_t be = __builtin_bswap16(static_cast<uint16_t>(value));
+        std::memcpy(out, &be, sizeof(be));
+    } else {
+        out[0] = static_cast<uint8_t>(value);
+    }
+    detail::g_fifoUsed += count;
+    detail::g_fifoPending = true;
+    if (detail::g_fifoUsed >= detail::kFifoStageBytes) [[unlikely]] {
+        detail::FlushFifo();
+    }
+}
 void FifoBurst(const uint8_t* data, uint32_t sizeBytes);
 
 // Called about every millisecond while the game thread waits in Sync.

@@ -7,9 +7,13 @@ extern "C" void __GXSetSUTexRegs();
 // FIFO Write Helpers
 // ============================================================================
 
-static void FifoWrite(u32 val, uint32_t sizeBytes) {
+static inline void FifoWrite(u32 val, uint32_t sizeBytes) {
     if (GxWorker::ShouldDefer()) {
-        EnsureAuroraFrameForFifo();
+        // Out-of-line only until the frame has begun; afterwards a gather-pipe word is a flag
+        // test plus the inline staging append.
+        if (!g_auroraFrameActive.load(std::memory_order_acquire)) {
+            EnsureAuroraFrameForFifo();
+        }
         GxWorker::FifoWrite(val, sizeBytes);
         return;
     }

@@ -3,6 +3,9 @@
 #include "gx_cp_decode.h"
 #include "isa/big_endian.h"
 
+#include <algorithm>
+#include <cstring>
+
 // Opcode constants and the stream helpers this file shares with gx_dl.cpp /
 // gx_vertex.cpp; see gx_stream_common.h.
 using namespace GxCmd;
@@ -694,17 +697,82 @@ static void HleFifoWriteGeneral(u32 val, uint32_t sizeBytes) {
 // Must behave exactly like GX_HLE_FIFO_Write32/16/8 run byte by byte. The ring is not
 // bulk-appended ahead of a single parse because the parser can re-enter GX HLE (nested display
 // lists, XF/draw calls), which would misorder that work relative to the stream.
+//
+// While the parser holds the head of an XF load or a raw direct draw that is still incomplete,
+// every further write only appends: the parse loop recomputes the packet size (for a draw, a walk
+// of the whole vertex descriptor), sees it is still short and returns. Inside one burst nothing
+// else runs between those writes, so the size cannot change; appending all but the packet's last
+// byte in one copy and letting that byte go through the parser is the same byte stream with the
+// same single parse at completion.
+static uint32_t IncompleteBufferedPacketBytes() {
+    const auto& g = g_hleGxState;
+    if (g.inBegin || g.fifoByteCount == 0 || IsDisplayListActive()) {
+        return 0;
+    }
+    const uint8_t* data = g.fifoBytes.data() + g.fifoReadOffset;
+    const uint8_t cmd = data[0];
+    const uint8_t opcode = cmd & GX_OPCODE_MASK_CMD;
+    uint32_t packetBytes = 0;
+    if (cmd == GX_NOP_CMD || cmd == GX_LOAD_BP_REG_CMD) {
+        return 0;
+    }
+    if (opcode == GX_LOAD_XF_REG_CMD) {
+        if (g.fifoByteCount < 5u) return 0;
+        packetBytes = 5u + (static_cast<uint32_t>(ReadBE16(data + 1)) + 1u) * 4u;
+    } else if (IsDrawOpcode(opcode)) {
+        if (g.fifoByteCount < 3u) return 0;
+        const uint16_t vtxCount = ReadBE16(data + 1);
+        uint32_t rawVertexSize = 0;
+        if (vtxCount == 0 ||
+            !TryGetRawDirectFifoVertexSize(static_cast<GXVtxFmt>(cmd & GX_VAT_MASK_CMD), rawVertexSize)) {
+            return 0;
+        }
+        packetBytes = 3u + static_cast<uint32_t>(vtxCount) * rawVertexSize;
+    } else {
+        return 0;
+    }
+    // A packet larger than the buffer is not held whole by the parser (XF overflow resets it,
+    // a draw streams per vertex), so only packets that fit are appended in bulk.
+    if (packetBytes > g.fifoBytes.size()) {
+        return 0;
+    }
+    return g.fifoByteCount < packetBytes ? packetBytes : 0;
+}
+
+static void AppendBufferedFifoBytes(const uint8_t* data, uint32_t count) {
+    auto& g = g_hleGxState;
+    if (g.fifoReadOffset + g.fifoByteCount + count > g.fifoBytes.size()) {
+        std::memmove(g.fifoBytes.data(), g.fifoBytes.data() + g.fifoReadOffset, g.fifoByteCount);
+        g.fifoReadOffset = 0;
+    }
+    std::memcpy(g.fifoBytes.data() + g.fifoReadOffset + g.fifoByteCount, data, count);
+    g.fifoByteCount += count;
+}
+
 static void HleFifoWriteBurstChunked(const uint8_t* data, uint32_t sizeBytes) {
     uint32_t offset = 0;
-    for (; offset + 4u <= sizeBytes; offset += 4u) {
-        HleFifoWrite(ReadBE32(data + offset), 4);
-    }
-    if (offset + 2u <= sizeBytes) {
-        HleFifoWrite(static_cast<u32>(ReadBE16(data + offset)), 2);
-        offset += 2u;
-    }
-    if (offset < sizeBytes) {
-        HleFifoWrite(static_cast<u32>(data[offset]), 1);
+    while (offset < sizeBytes) {
+        const uint32_t packetBytes = IncompleteBufferedPacketBytes();
+        if (packetBytes != 0) {
+            const uint32_t missing = packetBytes - static_cast<uint32_t>(g_hleGxState.fifoByteCount);
+            if (missing > 1u) {
+                const uint32_t take = std::min(missing - 1u, sizeBytes - offset);
+                AppendBufferedFifoBytes(data + offset, take);
+                offset += take;
+                continue;
+            }
+        }
+        const uint32_t remaining = sizeBytes - offset;
+        if (remaining >= 4u) {
+            HleFifoWrite(ReadBE32(data + offset), 4);
+            offset += 4u;
+        } else if (remaining >= 2u) {
+            HleFifoWrite(static_cast<u32>(ReadBE16(data + offset)), 2);
+            offset += 2u;
+        } else {
+            HleFifoWrite(static_cast<u32>(data[offset]), 1);
+            offset += 1u;
+        }
     }
 }
 
@@ -728,7 +796,7 @@ static uint32_t ApplyFifoPacketsDirect(const uint8_t* data, uint32_t sizeBytes) 
         const uint8_t cmd = packet[0];
         const uint8_t opcode = cmd & GX_OPCODE_MASK_CMD;
 
-        if (cmd == GX_NOP_CMD) {
+        if (cmd == GX_NOP_CMD || opcode == GX_CMD_INVL_VC_CMD) {
             offset += 1u;
             continue;
         }
@@ -770,6 +838,50 @@ static uint32_t ApplyFifoPacketsDirect(const uint8_t* data, uint32_t sizeBytes) 
             GXCallDisplayList(packet, runBytes);
             GXMarkFrameWork();
             offset += runBytes;
+            continue;
+        }
+
+        if (opcode >= GX_LOAD_INDX_A_CMD && opcode <= GX_LOAD_INDX_D_CMD) {
+            if (avail < 5u) break;
+            ApplyIndexedXfArrayForPacket(cmd, ReadBE32(packet + 1));
+            GXCallDisplayList(packet, 5);
+            GXMarkFrameWork();
+            offset += 5u;
+            continue;
+        }
+
+        if (opcode == GX_CMD_CALL_DL_CMD) {
+            if (avail < 9u) break;
+            const uint32_t listAddr = ReadBE32(packet + 1);
+            const uint32_t listSize = ReadBE32(packet + 5);
+            offset += 9u;
+            if (listAddr != 0 && listSize > 0) {
+                GX__CallDisplayList_80172f64(listAddr, listSize);
+            }
+            continue;
+        }
+
+        // A complete raw direct draw goes straight to aurora, as the parser does once its buffer
+        // holds the whole packet; without this, every word of the packet was re-parsed (and the
+        // vertex size recomputed) on its way into that buffer. Anything the parser would stream
+        // per vertex (indexed attributes, oversized packets) or a submit failure stops the walk
+        // and the parser takes over from this packet.
+        if (IsDrawOpcode(opcode)) {
+            if (avail < 3u) break;
+            const uint16_t vtxCount = ReadBE16(packet + 1);
+            if (vtxCount == 0) {
+                offset += 3u;
+                continue;
+            }
+            const GXVtxFmt vtxFmt = static_cast<GXVtxFmt>(cmd & GX_VAT_MASK_CMD);
+            uint32_t rawVertexSize = 0;
+            if (!TryGetRawDirectFifoVertexSize(vtxFmt, rawVertexSize)) break;
+            const uint32_t packetBytes = 3u + static_cast<uint32_t>(vtxCount) * rawVertexSize;
+            if (packetBytes > g_hleGxState.fifoBytes.size() || avail < packetBytes) break;
+            if (!TrySubmitRawDirectFifoDraw(packet, packetBytes, OpcodeToGXPrimitive(cmd), vtxFmt, vtxCount)) {
+                break;
+            }
+            offset += packetBytes;
             continue;
         }
 

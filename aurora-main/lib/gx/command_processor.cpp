@@ -20,6 +20,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <span>
 #include <vector>
 
@@ -166,18 +167,22 @@ PnMtxUsage pn_mtx_usage(const uint8_t* vertices, uint16_t vtxCount, uint32_t vtx
   if (g_gxState.vtxDesc[GX_VA_PNMTXIDX] != GX_DIRECT) {
     return {.mask = static_cast<uint16_t>(1u << std::min<uint32_t>(g_gxState.currentPnMtx, MaxPnMtx - 1))};
   }
-  Hasher topology;
-  topology.update(vtxCount);
+  // Gathered and hashed in one call: the same bytes a streaming hasher saw (vtxCount, then one
+  // row byte per vertex), so the same XXH3 value, without a streaming update per vertex.
+  thread_local std::vector<uint8_t> stream;
+  stream.resize(sizeof(vtxCount) + vtxCount);
+  std::memcpy(stream.data(), &vtxCount, sizeof(vtxCount));
+  uint8_t* rows = stream.data() + sizeof(vtxCount);
   uint16_t mask = 0;
   for (uint16_t vertex = 0; vertex < vtxCount; ++vertex) {
     // Matrix-index attributes come first in a vertex and are one byte each.
     const uint8_t row = vertices[static_cast<size_t>(vertex) * vtxStride] & 0x3fu;
-    topology.update(row);
+    rows[vertex] = row;
     if (const uint32_t index = row / 3u; index < MaxPnMtx) {
       mask |= static_cast<uint16_t>(1u << index);
     }
   }
-  return {.mask = mask, .topologySignature = static_cast<HashType>(topology.digest())};
+  return {.mask = mask, .topologySignature = xxh3_hash_s(stream.data(), stream.size())};
 }
 
 // Mesh identity: vertex data without the matrix-index bytes, which only select palette slots,
@@ -194,9 +199,16 @@ HashType draw_geometry_signature(const uint8_t* vertices, uint16_t vtxCount, uin
   if (matrixPrefix == 0) {
     hasher.update(vertices, static_cast<size_t>(vtxCount) * vtxStride);
   } else {
-    for (uint16_t vertex = 0; vertex < vtxCount; ++vertex) {
-      hasher.update(vertices + static_cast<size_t>(vertex) * vtxStride + matrixPrefix, vtxStride - matrixPrefix);
+    // Strip the matrix bytes into one buffer and hash it with a single update (same byte stream,
+    // same digest) instead of one streaming update per vertex.
+    thread_local std::vector<uint8_t> stripped;
+    const size_t slice = vtxStride - matrixPrefix;
+    stripped.resize(static_cast<size_t>(vtxCount) * slice);
+    uint8_t* out = stripped.data();
+    for (uint16_t vertex = 0; vertex < vtxCount; ++vertex, out += slice) {
+      std::memcpy(out, vertices + static_cast<size_t>(vertex) * vtxStride + matrixPrefix, slice);
     }
+    hasher.update(stripped.data(), stripped.size());
   }
   for (int i = GX_VA_POS; i <= GX_VA_TEX7; ++i) {
     if (g_gxState.vtxDesc[i] != GX_INDEX8 && g_gxState.vtxDesc[i] != GX_INDEX16) {

@@ -727,6 +727,22 @@ bool g_ringEnabled = [] {
     return v && *v && *v != '0';
 }();
 
+// Same translation unit and after the three flags, so ordered dynamic initialization sees them set.
+bool g_anyEnabled = g_enabled || g_argsEnabled || g_ringEnabled;
+
+// Keeps the original order: ring, first-seen trace, then argument logging.
+void RecordEnabled(uint32_t target, const CpuContext* ctx) {
+    if (g_ringEnabled) {
+        RecordRing(target, ctx);
+    }
+    if (g_enabled) {
+        Record(target);
+    }
+    if (g_argsEnabled) {
+        RecordArgs(target, ctx);
+    }
+}
+
 void RecordRing(uint32_t target, const CpuContext* ctx) {
     struct Entry { uint32_t target; uint32_t lr; };
     constexpr size_t kSize = 4096;

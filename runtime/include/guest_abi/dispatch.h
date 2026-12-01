@@ -31,8 +31,12 @@ void Record(uint32_t target);
 // SIN_TRACE_ARGS=0x801D0C00,0x80164494: log r3..r6 on every entry to these targets (first 200 hits each).
 extern bool g_argsEnabled;
 extern bool g_ringEnabled;
+// g_enabled || g_argsEnabled || g_ringEnabled, fixed at startup: the per-call hook tests this one
+// flag instead of three (every generated call site inlines the test).
+extern bool g_anyEnabled;
 void RecordRing(uint32_t target, const CpuContext* ctx);
 void RecordArgs(uint32_t target, const CpuContext* ctx);
+MKW_PPC_NO_INLINE MKW_PPC_COLD void RecordEnabled(uint32_t target, const CpuContext* ctx);
 } // namespace CallTrace
 
 // Periodic alarm service on the guest-call path. On hardware the decrementer
@@ -70,14 +74,8 @@ void GuestEntryHook(uint32_t address, CpuContext* ctx);
 
 inline void ApplyRuntimeCallOptions(uint32_t target, CpuContext* ctx) {
     PeriodicAlarmService::MaybeServicePeriodicAlarms(ctx);
-    if (__builtin_expect(CallTrace::g_ringEnabled, 0)) {
-        CallTrace::RecordRing(target, ctx);
-    }
-    if (__builtin_expect(CallTrace::g_enabled, 0)) {
-        CallTrace::Record(target);
-    }
-    if (__builtin_expect(CallTrace::g_argsEnabled, 0)) {
-        CallTrace::RecordArgs(target, ctx);
+    if (__builtin_expect(CallTrace::g_anyEnabled, 0)) {
+        CallTrace::RecordEnabled(target, ctx);
     }
     if (::GuestRegion::Is<0x8023BD38u>(target)) {
         // ScnRenderer::createPath receives the post-processing path mask in r4.

@@ -36,6 +36,9 @@ std::atomic<bool> g_active{false};
 constinit thread_local bool t_onWorker = false;
 constinit thread_local int t_inlineDepth = 0;
 bool g_fifoPending = false;
+// Gather-pipe staging for the game thread (see FifoWrite in gx_worker.h).
+alignas(64) uint8_t g_fifoStage[kFifoStageBytes];
+size_t g_fifoUsed = 0;
 } // namespace detail
 
 namespace {
@@ -51,7 +54,6 @@ constexpr size_t kCapacity = size_t{8} << 20;
 // How long the worker keeps polling before it sleeps; recording arrives in bursts and each wake-up
 // costs the game thread a lock and notify.
 constexpr auto kIdleSpin = std::chrono::microseconds{50};
-constexpr size_t kFifoFlushBytes = 8 * 1024;
 constexpr uint8_t kFifoBurstTag = 0xB0;
 
 uint8_t* g_ring = nullptr;
@@ -69,7 +71,6 @@ std::atomic<bool> g_stop{false};
 std::atomic<bool> g_abandon{false};
 std::atomic<bool> g_exited{false};
 std::thread* g_thread = nullptr;
-std::vector<uint8_t> g_fifoBytes;
 
 constexpr size_t AlignUp(size_t value) { return (value + detail::kAlign - 1) & ~(detail::kAlign - 1); }
 
@@ -320,39 +321,43 @@ void Commit() {
     }
 }
 
+// One ReplayFifo record holding a single burst: [u32 records size][tag][u32 length][bytes].
+void EmitFifoBurstRecord(const uint8_t* bytes, uint32_t length) {
+    const uint32_t recordsSize = 1u + static_cast<uint32_t>(sizeof(length)) + length;
+    auto* payload = static_cast<uint8_t*>(Reserve(sizeof(recordsSize) + recordsSize, &ReplayFifo));
+    std::memcpy(payload, &recordsSize, sizeof(recordsSize));
+    payload[sizeof(recordsSize)] = kFifoBurstTag;
+    std::memcpy(payload + sizeof(recordsSize) + 1, &length, sizeof(length));
+    std::memcpy(payload + sizeof(recordsSize) + 1 + sizeof(length), bytes, length);
+    Commit();
+}
+
 void FlushFifo() {
     g_fifoPending = false;
-    if (g_fifoBytes.empty()) {
+    if (g_fifoUsed == 0) {
         return;
     }
-    const uint32_t size = static_cast<uint32_t>(g_fifoBytes.size());
-    void* payload = Reserve(sizeof(size) + size, &ReplayFifo);
-    std::memcpy(payload, &size, sizeof(size));
-    std::memcpy(static_cast<uint8_t*>(payload) + sizeof(size), g_fifoBytes.data(), size);
-    g_fifoBytes.clear();
-    Commit();
+    const uint32_t size = static_cast<uint32_t>(g_fifoUsed);
+    g_fifoUsed = 0;
+    EmitFifoBurstRecord(g_fifoStage, size);
 }
 } // namespace detail
 
-void FifoWrite(uint32_t value, uint32_t sizeBytes) {
-    const size_t at = g_fifoBytes.size();
-    g_fifoBytes.resize(at + 1 + sizeof(value));
-    g_fifoBytes[at] = static_cast<uint8_t>(sizeBytes);
-    std::memcpy(g_fifoBytes.data() + at + 1, &value, sizeof(value));
-    detail::g_fifoPending = true;
-    if (g_fifoBytes.size() >= kFifoFlushBytes) {
-        detail::FlushFifo();
-    }
-}
-
 void FifoBurst(const uint8_t* data, uint32_t sizeBytes) {
-    const size_t at = g_fifoBytes.size();
-    g_fifoBytes.resize(at + 1 + sizeof(sizeBytes) + sizeBytes);
-    g_fifoBytes[at] = kFifoBurstTag;
-    std::memcpy(g_fifoBytes.data() + at + 1, &sizeBytes, sizeof(sizeBytes));
-    std::memcpy(g_fifoBytes.data() + at + 1 + sizeof(sizeBytes), data, sizeBytes);
+    using detail::g_fifoStage;
+    using detail::g_fifoUsed;
+    using detail::kFifoStageBytes;
+    if (g_fifoUsed + sizeBytes > kFifoStageBytes) {
+        detail::FlushFifo();
+        if (sizeBytes >= kFifoStageBytes) {
+            detail::EmitFifoBurstRecord(data, sizeBytes);
+            return;
+        }
+    }
+    std::memcpy(g_fifoStage + g_fifoUsed, data, sizeBytes);
+    g_fifoUsed += sizeBytes;
     detail::g_fifoPending = true;
-    if (g_fifoBytes.size() >= kFifoFlushBytes) {
+    if (g_fifoUsed >= kFifoStageBytes) {
         detail::FlushFifo();
     }
 }
@@ -473,7 +478,6 @@ void Start() {
     if (g_ring == nullptr) {
         g_ring = static_cast<uint8_t*>(::operator new(kCapacity, std::align_val_t{64}));
     }
-    g_fifoBytes.reserve(kFifoFlushBytes + 4096);
     g_stop.store(false, std::memory_order_relaxed);
     g_abandon.store(false, std::memory_order_relaxed);
     g_exited.store(false, std::memory_order_relaxed);
