@@ -590,14 +590,17 @@ bool is_shadow_decal(const ShaderConfig& config, const uint8_t* vertices, uint16
   if (config.tevStageCount != 1) return false;
   const auto& st = config.tevStages[0];
   if (st.colorPass.a != GX_CC_ZERO || st.colorPass.b != GX_CC_TEXC || st.colorPass.c != GX_CC_RASC ||
-      st.colorPass.d != GX_CC_ZERO || st.texMapId >= GX_MAX_TEXMAP)
+      st.colorPass.d != GX_CC_ZERO || st.texMapId >= GX_MAX_TEXMAP || st.colorOp.op != GX_TEV_ADD ||
+      st.colorOp.bias != GX_TB_ZERO || st.colorOp.scale != GX_CS_SCALE_1)
     return false;
   const auto& bind = g_gxState.textures[st.texMapId];
   if (!bind || !bind.ref || bind.ref->gxFormat != gfx::InvalidTextureFormat) return false;
   float vertex[4]{};
   if (!average_vertex_color(config, vertices, count, vertex)) return false;
+  // A shadow tint is a dark neutral grey. White/bright vertex colour over an EFB copy is a backdrop or
+  // composite layer (the title/menu sky), which must keep drawing.
   const float hi = std::max({vertex[0], vertex[1], vertex[2]}), lo = std::min({vertex[0], vertex[1], vertex[2]});
-  return hi - lo < 0.08f;
+  return hi - lo < 0.08f && hi < 0.6f;
 }
 
 void record_emissive_light(const ShaderConfig& config, GXPrimitive prim, const uint8_t* vertices, uint16_t count) noexcept {
