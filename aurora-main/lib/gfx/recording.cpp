@@ -50,7 +50,6 @@ extern "C" void aurora_set_strong_bounce(bool enabled) { s_strongBounce.store(en
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
-#include <map>
 #include <memory>
 #include <thread>
 #include <mutex>

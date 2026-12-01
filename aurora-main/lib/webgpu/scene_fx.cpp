@@ -200,15 +200,18 @@ fn depth_normal(p: vec2i, c: vec3f) -> vec3f {
         let l = normalize(u.sun_dir.xyz);
         ndl = dot(n,l);
         if (ndl > 0.0) {
-            // Soft shadow: jitter inside a ~1.4 degree cone; the filter integrates the penumbra.
-            let a = 6.2831853*noise;
+            // Soft shadow: two stratified rays inside a ~1 degree cone (opposite half-discs), the filter
+            // integrates the rest of the penumbra. Two rays halve the speckle of a single jittered ray.
             let lt = normalize(cross(select(vec3f(0,1,0),vec3f(1,0,0),abs(l.y)>0.9),l));
             let lb = cross(l,lt);
-            let r = 0.025*sqrt(fract(noise*7.31+0.5));
-            let d = normalize(l + (lt*cos(a)+lb*sin(a))*r);
             let reach = clamp(z*6.0, 300.0, 8000.0);
             let contact = clamp(z*0.04, 0.6, 8.0);
-            sun = select(1.0, 0.0, trace_shadow(origin, d, reach, contact));
+            let a = 3.14159265*noise;
+            let r = 0.018*sqrt(fract(noise*7.31+0.5));
+            let o = (lt*cos(a)+lb*sin(a))*r;
+            let hit0 = trace_shadow(origin, normalize(l + o), reach, contact);
+            let hit1 = trace_shadow(origin, normalize(l - 0.6*o), reach, contact);
+            sun = 1.0 - 0.5*(select(0.0, 1.0, hit0) + select(0.0, 1.0, hit1));
         }
     }
     var ambient = 1.0;

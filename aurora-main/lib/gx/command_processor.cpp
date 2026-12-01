@@ -22,7 +22,6 @@
 #include <cstdint>
 #include <cstring>
 #include <span>
-#include <map>
 #include <vector>
 
 namespace aurora::gx::fifo {
