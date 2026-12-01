@@ -1,5 +1,6 @@
 #pragma once
 #include "../webgpu/rtgi.hpp"
+#include "../webgpu/scene_fx.hpp"
 
 #include "pipeline_cache.hpp"
 #include "pixel_perfect.hpp"
@@ -94,6 +95,9 @@ struct RenderPass {
   unsigned giGeometry = 0;
   bool applyAmbientOcclusion = false;
   bool applyGlobalIllumination = false;
+  bool applyRayTracedGi = false;
+  bool applySceneFx = false;
+  webgpu::scene_fx::Frame sceneFx;
   std::vector<webgpu::rtgi::Triangle> giTriangles;
   std::vector<webgpu::rtgi::Node> giNodes;
   // Set while the BVH is built in the background (rtgi::submit_bvh_job): it owns the final triangles and

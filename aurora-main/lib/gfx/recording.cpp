@@ -50,6 +50,7 @@ extern "C" void aurora_set_strong_bounce(bool enabled) { s_strongBounce.store(en
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <map>
 #include <memory>
 #include <thread>
 #include <mutex>
@@ -90,6 +91,13 @@ struct FrameRecorder {
   bool giCameraSampled = false;
   webgpu::rtgi::Camera giCamera;
   webgpu::rtgi::GeometryHistory giHistory;
+  // Scene FX inputs: the stage light and fog seen in this frame's opaque world draws, and emissive
+  // lights (shots, explosions) gathered over the whole frame. Lights reach the next frame's main pass,
+  // because effects are drawn after the main pass is handed to the encoder.
+  float sunWeight = 0.f;
+  webgpu::scene_fx::Frame sceneFx;
+  uint32_t lightCount = 0, lastLightCount = 0;
+  std::array<webgpu::scene_fx::PointLight, webgpu::scene_fx::MaxLights * 2> lights, lastLights;
   uint32_t drawCallCount = 0;
   uint32_t mergedDrawCallCount = 0;
   bool inOffscreen = false;
@@ -724,6 +732,70 @@ void enqueue_op(FramePacket& frame, uint32_t opIndex) {
   });
 }
 
+// Off-screen scenery stays in the BVH for RTGI with retention, and always for shadows and volumetrics
+// (an occluder above or behind the camera still casts into the view).
+bool retain_scene_geometry() noexcept {
+  return (aurora_ray_traced_gi_enabled() && aurora_retain_culled_gi_enabled()) || webgpu::scene_fx::shadows_enabled() ||
+         webgpu::scene_fx::volumetrics_enabled();
+}
+
+// The stage light is the brightest directional GX light (a light position far from the camera) used by
+// lit opaque world draws; fog comes from the same draws.
+void observe_scene_light() noexcept {
+  const auto& gx = gx::g_gxState;
+  auto& fx = g_recorder.sceneFx;
+  // GX perspective fog: A = n*f / ((f-n)(end-start)), C = start/(end-start); the projection holds
+  // -n*f/(f-n) in m2[3], so end-start = -m2[3]/A.
+  if (gx.fog.type != GX_FOG_NONE && !fx.fogValid && gx.fog.a > 0.f && gx.proj.m2[3] < 0.f) {
+    const float span = -gx.proj.m2[3] / gx.fog.a;
+    if (std::isfinite(span) && span > 0.f) {
+      fx.fogValid = true;
+      fx.fogColor = {gx.fog.color[0], gx.fog.color[1], gx.fog.color[2]};
+      fx.fogStart = gx.fog.c * span;
+      fx.fogEnd = fx.fogStart + span;
+    }
+  }
+  for (unsigned channel = 0; channel < 2; ++channel) {
+    const auto mask = gx.colorChannelState[channel].lightMask;
+    for (unsigned i = 0; i < GX::MaxLights; ++i) {
+      if (!mask.test(i)) continue;
+      const auto& light = gx.lights[i];
+      const float px = light.pos[0], py = light.pos[1], pz = light.pos[2];
+      const float distance = std::sqrt(px * px + py * py + pz * pz);
+      if (!(distance > 1.e4f) || !std::isfinite(distance)) continue;
+      const float weight = 0.2126f * light.color[0] + 0.7152f * light.color[1] + 0.0722f * light.color[2];
+      if (weight <= g_recorder.sunWeight) continue;
+      g_recorder.sunWeight = weight;
+      fx.sunValid = true;
+      fx.sunDirection = {px / distance, py / distance, pz / distance};
+      const float peak = std::max({light.color[0], light.color[1], light.color[2], 1e-4f});
+      fx.sunColor = {light.color[0] / peak, light.color[1] / peak, light.color[2] / peak};
+    }
+  }
+}
+
+void fill_scene_fx(webgpu::scene_fx::Frame& out) noexcept {
+  out = g_recorder.sceneFx;
+  AuroraSceneLight scene{};
+  aurora_read_scene_light(&scene);
+  const float up = std::sqrt(scene.cameraUp[0] * scene.cameraUp[0] + scene.cameraUp[1] * scene.cameraUp[1] +
+                             scene.cameraUp[2] * scene.cameraUp[2]);
+  if (up > 0.5f) {
+    out.upValid = true;
+    out.up = {scene.cameraUp[0] / up, scene.cameraUp[1] / up, scene.cameraUp[2] / up};
+  }
+  // Strongest emissive lights of the previous frame.
+  const uint32_t count = g_recorder.lastLightCount;
+  std::array<uint32_t, webgpu::scene_fx::MaxLights * 2> order{};
+  for (uint32_t i = 0; i < count; ++i) order[i] = i;
+  const auto& lights = g_recorder.lastLights;
+  std::sort(order.begin(), order.begin() + count, [&](uint32_t a, uint32_t b) {
+    return lights[a].intensity * lights[a].radius > lights[b].intensity * lights[b].radius;
+  });
+  out.lightCount = std::min(count, webgpu::scene_fx::MaxLights);
+  for (uint32_t i = 0; i < out.lightCount; ++i) out.lights[i] = lights[order[i]];
+}
+
 void enqueue_pass(FramePacket& frame, uint32_t passIndex) {
   auto& pass = frame.renderPasses[passIndex];
   if (pass.giGeometry && pass.copySourceTexture && pass.copySourceDepthView &&
@@ -739,6 +811,9 @@ void enqueue_pass(FramePacket& frame, uint32_t passIndex) {
       const auto& size = pass.colorAttachments[SceneColorAttachmentIndex].size;
       pass.applyAmbientOcclusion = aurora_ambient_occlusion_enabled();
       pass.applyGlobalIllumination = aurora_global_illumination_enabled() || aurora_ray_traced_gi_enabled();
+      pass.applyRayTracedGi = aurora_ray_traced_gi_enabled();
+      pass.applySceneFx = webgpu::scene_fx::any_enabled();
+      if (pass.applySceneFx) fill_scene_fx(pass.sceneFx);
       pass.giDepth = acquire_pass_snapshot(size.width, size.height, false, true, false).depth;
       if (!pass.giTriangles.empty() && g_recorder.giCameraSampled) {
         const auto liveCount = pass.giTriangles.size();
@@ -794,7 +869,12 @@ void begin_recording(FramePacket& packet, size_t frameSlot) {
   g_recorder.giScheduled = false;
   g_recorder.giCameraSampled = false;
   g_recorder.giCamera = {};
-  if (!aurora_ray_traced_gi_enabled() || !aurora_retain_culled_gi_enabled()) g_recorder.giHistory.clear();
+  if (!retain_scene_geometry()) g_recorder.giHistory.clear();
+  g_recorder.lastLights = g_recorder.lights;
+  g_recorder.lastLightCount = g_recorder.lightCount;
+  g_recorder.lightCount = 0;
+  g_recorder.sunWeight = 0.f;
+  g_recorder.sceneFx = {};
   g_recorder.packet = &packet;
   g_recorder.frameSlot = frameSlot;
   g_passSnapshotPools[frameSlot].used = 0;
@@ -1129,8 +1209,10 @@ void resolve_pass_into(TextureHandle texture, ClipRect rect, bool clearColor, bo
   for (uint32_t i = 0; i < newPass.colorAttachmentCount; ++i) {
     auto& color = newPass.colorAttachments[i];
     color.loadOp = wgpu::LoadOp::Undefined;
+    // Velocity is scene state like depth: a colour-only clear starts a post-process step (the copied scene is
+    // redrawn as a screen-space composite), so the 3D motion beneath must survive it.
     if (fullTarget && ((color.semantic == ColorAttachmentSemantic::Normal && clearDepth) ||
-                       (color.semantic == ColorAttachmentSemantic::Velocity && clearColor))) {
+                       (color.semantic == ColorAttachmentSemantic::Velocity && clearColor && clearDepth))) {
       color.clear = true;
     } else {
       color.clear = false;
@@ -1335,9 +1417,9 @@ bool resolve_pass(const ResolveDesc& desc, ResolvedTargets& out) {
 }
 
 std::vector<webgpu::rtgi::Triangle>* ray_trace_geometry() noexcept {
-  if (!aurora_ray_traced_gi_enabled() || !g_recorder.active() || g_recorder.inOffscreen ||
+  if (!(aurora_ray_traced_gi_enabled() || webgpu::scene_fx::needs_geometry()) || !g_recorder.active() || g_recorder.inOffscreen ||
       g_recorder.giScheduled || g_recorder.currentRenderPass == UINT32_MAX) return nullptr;
-  if (aurora_retain_culled_gi_enabled() && !g_recorder.giCameraSampled) {
+  if (retain_scene_geometry() && !g_recorder.giCameraSampled) {
     g_recorder.giCameraSampled = true;
     if (const auto provider = s_cameraProvider.load(); provider &&
         !provider(g_recorder.giCamera.view.data(), &g_recorder.giCamera.scene))
@@ -1348,6 +1430,26 @@ std::vector<webgpu::rtgi::Triangle>* ray_trace_geometry() noexcept {
   if (triangles.empty() && triangles.capacity() < frame.giTriangleScratch.capacity())
     triangles.swap(frame.giTriangleScratch);
   return &triangles;
+}
+
+void note_emissive_light(const webgpu::scene_fx::PointLight& light) noexcept {
+  if (!g_recorder.active() || g_recorder.inOffscreen) return;
+  // Merge glows that overlap (a shot's core and halo, explosion layers) into one stronger light.
+  for (uint32_t i = 0; i < g_recorder.lightCount; ++i) {
+    auto& l = g_recorder.lights[i];
+    float d2 = 0.f;
+    for (unsigned k = 0; k < 3; ++k) d2 += (l.position[k] - light.position[k]) * (l.position[k] - light.position[k]);
+    const float reach = 0.3f * std::max(l.radius, light.radius);
+    if (d2 < reach * reach) {
+      const float total = l.intensity + light.intensity;
+      for (unsigned k = 0; k < 3; ++k)
+        l.color[k] = (l.color[k] * l.intensity + light.color[k] * light.intensity) / std::max(total, 1e-6f);
+      l.intensity = std::min(total, 4.f);
+      l.radius = std::max(l.radius, light.radius);
+      return;
+    }
+  }
+  if (g_recorder.lightCount < g_recorder.lights.size()) g_recorder.lights[g_recorder.lightCount++] = light;
 }
 
 bool note_projection_draw(bool orthographic) noexcept {
@@ -1365,8 +1467,9 @@ bool note_projection_draw(bool orthographic) noexcept {
     enqueue_pass(frame, g_recorder.currentRenderPass);
     resume_efb_pass_loading(current);
   }
+  if (opaqueWorld && webgpu::scene_fx::any_enabled() && !g_recorder.giScheduled) observe_scene_light();
   if (opaqueWorld && (aurora_ambient_occlusion_enabled() || aurora_global_illumination_enabled() ||
-                      aurora_ray_traced_gi_enabled())) {
+                      aurora_ray_traced_gi_enabled() || webgpu::scene_fx::any_enabled())) {
     auto& candidate = current_render_passes()[g_recorder.currentRenderPass];
     const auto& proj = gx::g_gxState.proj;
     const auto& vp = gx::g_gxState.renderViewport;
@@ -1388,6 +1491,7 @@ bool note_projection_draw(bool orthographic) noexcept {
         projection[3] < 0.f && vp.width > 0.5f * size.width && vp.height > 0.5f * size.height) {
       candidate.giProjection = projection;
       candidate.giScreenCenter = screenCenter;
+      g_recorder.sceneFx.viewport = {vp.left, vp.top, vp.left + vp.width, vp.top + vp.height};
       ++candidate.giGeometry;
     }
   }

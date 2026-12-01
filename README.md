@@ -25,7 +25,7 @@ A native PC port of Treasure's Wii rail shooter. Run the original campaign with 
 - **Modern aiming:** mouse, dual-stick or gyro, fully remappable.
 - **4K everything:** any internal resolution, FSR, DLSS/DLAA, MSAA, frame generation and VRR.
 - **HD remaster packs:** 292 remastered world and character textures plus a rebuilt 4K HUD, on by default.
-- **Optional lighting upgrades:** ray-traced bounce light, reflections, impact lighting and stage atmosphere.
+- **Lighting upgrades:** ray-traced bounce light, sun shadows and ambient occlusion, light from every shot and explosion, volumetric light shafts, HD material relief and HD skies.
 - **Any Wii disc format:** ISO, NKit, RVZ, WIA, WBFS, CHD, CISO, GCZ, WDF or an extracted folder, with automatic key search.
 - **RecompLauncher ready:** one-click setup and settings through [RecompLauncher](https://recomplauncher.com/).
 

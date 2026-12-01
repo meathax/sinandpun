@@ -289,7 +289,8 @@ void render(wgpu::CommandEncoder& cmd, FramePacket& frame, RenderPass& passInfo,
       pending.giNodes.swap(pending.giBvhJob->nodes);
       pending.giBvhJob.reset();
     }
-    const bool rayTraced = !passInfo.giNodes.empty();
+    // The BVH is also built for Scene FX (shadows, AO, volumetrics); RTGI runs only when enabled.
+    const bool rayTraced = !passInfo.giNodes.empty() && passInfo.applyRayTracedGi;
     // Replays (interpolation slots and uncapped idle re-renders) are encoded and
     // submitted while the next native frame may already have queued its GI
     // writes. They composite the irradiance the native frame produced and never
@@ -339,6 +340,11 @@ void render(wgpu::CommandEncoder& cmd, FramePacket& frame, RenderPass& passInfo,
     if (passInfo.applyAmbientOcclusion) {
       lit = webgpu::resample_present_source(cmd, full, lit, SAMPLER_BILINEAR, false, depth,
                                             webgpu::BouncePass::None, {}, {}, {}, {}, false, replay);
+    }
+    if (passInfo.applySceneFx) {
+      lit = webgpu::scene_fx::apply(cmd, lit, depth, passInfo.giProjection, passInfo.giScreenCenter,
+                                    passInfo.giTriangles, passInfo.giNodes, rayTraced && !replay, passInfo.sceneFx,
+                                    replay);
     }
     if (passInfo.msaaSamples == 1 && lit.texture.Get() != scene.texture.Get()) {
       const wgpu::TexelCopyTextureInfo src{.texture=lit.texture}, dst{.texture=scene.texture};

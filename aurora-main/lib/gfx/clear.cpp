@@ -47,7 +47,7 @@ fn vs_main(@builtin(vertex_index) vtxIdx: u32) -> VertexOutput {
   }
   for (uint32_t i = 0; i < layout.colorAttachmentCount; ++i) {
     if (((config.clearDepth && layout.colorAttachments[i].semantic == ColorAttachmentSemantic::Normal) ||
-        (config.clearColor && layout.colorAttachments[i].semantic == ColorAttachmentSemantic::Velocity))) {
+        (config.clearColor && config.clearDepth && layout.colorAttachments[i].semantic == ColorAttachmentSemantic::Velocity))) {
       outputs += fmt::format("    @location({0}) normal{0}: vec4f,\n", i);
       values += fmt::format("    out.normal{} = vec4f(0.0);\n", i);
     }
@@ -108,7 +108,7 @@ wgpu::RenderPipeline create_pipeline(const PipelineConfig& config, const RenderT
     colorTargets[i] = {
         .format = layout.colorAttachments[i].format,
         .writeMask = ((config.clearDepth && layout.colorAttachments[i].semantic == ColorAttachmentSemantic::Normal) ||
-        (config.clearColor && layout.colorAttachments[i].semantic == ColorAttachmentSemantic::Velocity))
+        (config.clearColor && config.clearDepth && layout.colorAttachments[i].semantic == ColorAttachmentSemantic::Velocity))
                          ? wgpu::ColorWriteMask::All
                          : wgpu::ColorWriteMask::None,
     };

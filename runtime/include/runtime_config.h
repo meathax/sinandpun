@@ -89,6 +89,11 @@ struct RuntimeUserConfig {
     std::optional<bool> probeMaterials;
     std::optional<bool> combatLight;
     std::optional<bool> contactShadow;
+    std::optional<bool> rtShadows;
+    std::optional<bool> materialMaps;
+    std::optional<bool> rtAmbientOcclusion;
+    std::optional<bool> dynamicLights;
+    std::optional<bool> volumetricLighting;
     std::optional<bool> stageAtmosphere;
     std::optional<bool> pixelLighting;
     std::optional<bool> hdHud;
@@ -921,6 +926,11 @@ inline RuntimeUserConfig ParseConfigDocument(const toml::value& document) {
     config.probeMaterials = FindConfigValue<bool>(document, "video", "probe_materials");
     config.combatLight = FindConfigValue<bool>(document, "video", "combat_light");
     config.contactShadow = FindConfigValue<bool>(document, "video", "contact_shadow");
+    config.rtShadows = FindConfigValue<bool>(document, "video", "rt_shadows");
+    config.materialMaps = FindConfigValue<bool>(document, "video", "material_maps");
+    config.rtAmbientOcclusion = FindConfigValue<bool>(document, "video", "rt_ambient_occlusion");
+    config.dynamicLights = FindConfigValue<bool>(document, "video", "dynamic_lights");
+    config.volumetricLighting = FindConfigValue<bool>(document, "video", "volumetric_lighting");
     config.stageAtmosphere = FindConfigValue<bool>(document, "video", "stage_atmosphere");
     config.pixelLighting = FindConfigValue<bool>(document, "video", "per_pixel_lighting");
     config.hdHud = FindConfigValue<bool>(document, "video", "hd_hud");
@@ -1728,6 +1738,11 @@ inline bool SurfaceHighlights() { return Get().surfaceHighlights.value_or(false)
 inline bool ProbeMaterials() { return Get().probeMaterials.value_or(false); }
 inline bool CombatLight() { return Get().combatLight.value_or(false); }
 inline bool ContactShadow() { return Get().contactShadow.value_or(false); }
+inline bool RtShadows() { return Get().rtShadows.value_or(true); }
+inline bool MaterialMaps() { return Get().materialMaps.value_or(true); }
+inline bool RtAmbientOcclusion() { return Get().rtAmbientOcclusion.value_or(true); }
+inline bool DynamicLights() { return Get().dynamicLights.value_or(true); }
+inline bool VolumetricLighting() { return Get().volumetricLighting.value_or(true); }
 inline bool StageAtmosphere() { return Get().stageAtmosphere.value_or(false); }
 inline bool PixelLighting() { return Get().pixelLighting.value_or(false); }
 // Built-in high-resolution HUD/GUI textures from hd_hud/ beside the executable (default on).

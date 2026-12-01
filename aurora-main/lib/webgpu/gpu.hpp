@@ -76,6 +76,9 @@ const char* present_mode_name() noexcept;
 bool refresh_surface(bool recreate = true);
 void resize_swapchain(uint32_t width, uint32_t height, uint32_t nativeWidth, uint32_t nativeHeight, bool force = false);
 TextureWithSampler create_render_texture(uint32_t width, uint32_t height, bool multisampled);
+// The RTGI BVH storage buffers (valid after a RayGather upload this frame).
+wgpu::Buffer gi_node_buffer() noexcept;
+wgpu::Buffer gi_triangle_buffer() noexcept;
 bool enable_normal_buffer();
 const TextureWithSampler& present_source() noexcept;
 wgpu::BindGroup create_copy_bind_group(const TextureWithSampler& source);

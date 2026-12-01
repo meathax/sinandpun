@@ -314,6 +314,11 @@ bool g_surfaceHighlights = RuntimeConfigFile::SurfaceHighlights();
 bool g_probeMaterials = RuntimeConfigFile::ProbeMaterials();
 bool g_combatLight = RuntimeConfigFile::CombatLight();
 bool g_contactShadow = RuntimeConfigFile::ContactShadow();
+bool g_rtShadows = RuntimeConfigFile::RtShadows();
+bool g_materialMaps = RuntimeConfigFile::MaterialMaps();
+bool g_rtAmbientOcclusion = RuntimeConfigFile::RtAmbientOcclusion();
+bool g_dynamicLights = RuntimeConfigFile::DynamicLights();
+bool g_volumetricLighting = RuntimeConfigFile::VolumetricLighting();
 bool g_stageAtmosphere = RuntimeConfigFile::StageAtmosphere();
 bool g_pixelLighting = RuntimeConfigFile::PixelLighting();
 std::atomic<bool> g_sceneGlow{RuntimeConfigFile::SceneGlow()};
@@ -382,8 +387,14 @@ void ApplyUpscaler() {
     aurora_set_probe_materials(g_enhancementsEnabled && g_probeMaterials);
     aurora_set_combat_light(g_enhancementsEnabled && g_combatLight);
     aurora_set_contact_shadow(g_enhancementsEnabled && g_contactShadow);
+    aurora_set_rt_shadows(g_enhancementsEnabled && g_rtShadows);
+    aurora_set_material_maps(g_enhancementsEnabled && g_materialMaps);
+    aurora_set_rt_ambient_occlusion(g_enhancementsEnabled && g_rtAmbientOcclusion);
+    aurora_set_dynamic_lights(g_enhancementsEnabled && g_dynamicLights);
+    aurora_set_volumetric_lighting(g_enhancementsEnabled && g_volumetricLighting);
     aurora_set_stage_atmosphere(g_enhancementsEnabled && g_stageAtmosphere);
-    aurora_set_pixel_lighting(g_enhancementsEnabled && g_pixelLighting);
+    // HD material maps act through per-pixel lighting.
+    aurora_set_pixel_lighting(g_enhancementsEnabled && (g_pixelLighting || g_materialMaps));
     ApplyHdHud(g_hdHud);
     ApplyHdWorld(g_hdWorld);
     aurora_set_enhanced_bloom(g_sceneGlow.load(std::memory_order_relaxed) && g_enhancementsEnabled && g_enhancedBloom);
@@ -496,6 +507,11 @@ struct GraphicsState {
     bool probeMaterials = g_probeMaterials;
     bool combatLight = g_combatLight;
     bool contactShadow = g_contactShadow;
+    bool rtShadows = g_rtShadows;
+    bool materialMaps = g_materialMaps;
+    bool rtAmbientOcclusion = g_rtAmbientOcclusion;
+    bool dynamicLights = g_dynamicLights;
+    bool volumetricLighting = g_volumetricLighting;
     bool stageAtmosphere = g_stageAtmosphere;
     bool pixelLighting = g_pixelLighting;
     bool sceneGlow = g_sceneGlow.load(std::memory_order_relaxed);
@@ -547,6 +563,11 @@ GraphicsState CurrentGraphicsState() {
         .probeMaterials = g_probeMaterials,
         .combatLight = g_combatLight,
         .contactShadow = g_contactShadow,
+        .rtShadows = g_rtShadows,
+        .materialMaps = g_materialMaps,
+        .rtAmbientOcclusion = g_rtAmbientOcclusion,
+        .dynamicLights = g_dynamicLights,
+        .volumetricLighting = g_volumetricLighting,
         .stageAtmosphere = g_stageAtmosphere,
         .pixelLighting = g_pixelLighting,
         .sceneGlow = g_sceneGlow.load(std::memory_order_relaxed),
@@ -645,6 +666,11 @@ void ApplyGraphicsLive(GraphicsState next) {
     g_probeMaterials = next.probeMaterials;
     g_combatLight = next.combatLight;
     g_contactShadow = next.contactShadow;
+    g_rtShadows = next.rtShadows;
+    g_materialMaps = next.materialMaps;
+    g_rtAmbientOcclusion = next.rtAmbientOcclusion;
+    g_dynamicLights = next.dynamicLights;
+    g_volumetricLighting = next.volumetricLighting;
     g_stageAtmosphere = next.stageAtmosphere;
     g_pixelLighting = next.pixelLighting;
     g_sceneGlow.store(next.sceneGlow, std::memory_order_relaxed);
@@ -724,12 +750,22 @@ void PersistGraphics(const GraphicsState& state) {
     userConfig.probeMaterials = state.probeMaterials;
     userConfig.combatLight = state.combatLight;
     userConfig.contactShadow = state.contactShadow;
+    userConfig.rtShadows = state.rtShadows;
+    userConfig.materialMaps = state.materialMaps;
+    userConfig.rtAmbientOcclusion = state.rtAmbientOcclusion;
+    userConfig.dynamicLights = state.dynamicLights;
+    userConfig.volumetricLighting = state.volumetricLighting;
     userConfig.stageAtmosphere = state.stageAtmosphere;
     RuntimeConfigFile::WriteSetting("video", "projected_caustics", state.projectedCaustics ? "true" : "false");
     RuntimeConfigFile::WriteSetting("video", "surface_highlights", state.surfaceHighlights ? "true" : "false");
     RuntimeConfigFile::WriteSetting("video", "probe_materials", state.probeMaterials ? "true" : "false");
     RuntimeConfigFile::WriteSetting("video", "combat_light", state.combatLight ? "true" : "false");
     RuntimeConfigFile::WriteSetting("video", "contact_shadow", state.contactShadow ? "true" : "false");
+    RuntimeConfigFile::WriteSetting("video", "rt_shadows", state.rtShadows ? "true" : "false");
+    RuntimeConfigFile::WriteSetting("video", "material_maps", state.materialMaps ? "true" : "false");
+    RuntimeConfigFile::WriteSetting("video", "rt_ambient_occlusion", state.rtAmbientOcclusion ? "true" : "false");
+    RuntimeConfigFile::WriteSetting("video", "dynamic_lights", state.dynamicLights ? "true" : "false");
+    RuntimeConfigFile::WriteSetting("video", "volumetric_lighting", state.volumetricLighting ? "true" : "false");
     RuntimeConfigFile::WriteSetting("video", "stage_atmosphere", state.stageAtmosphere ? "true" : "false");
     userConfig.pixelLighting = state.pixelLighting;
     RuntimeConfigFile::WriteSetting("video", "per_pixel_lighting", state.pixelLighting ? "true" : "false");
@@ -797,6 +833,11 @@ bool GraphicsDraftDirty() {
              g_graphicsDraft.probeMaterials == g_probeMaterials &&
              g_graphicsDraft.combatLight == g_combatLight &&
              g_graphicsDraft.contactShadow == g_contactShadow &&
+             g_graphicsDraft.rtShadows == g_rtShadows &&
+             g_graphicsDraft.materialMaps == g_materialMaps &&
+             g_graphicsDraft.rtAmbientOcclusion == g_rtAmbientOcclusion &&
+             g_graphicsDraft.dynamicLights == g_dynamicLights &&
+             g_graphicsDraft.volumetricLighting == g_volumetricLighting &&
              g_graphicsDraft.stageAtmosphere == g_stageAtmosphere &&
              g_graphicsDraft.pixelLighting == g_pixelLighting &&
              g_graphicsDraft.sceneGlow == g_sceneGlow.load(std::memory_order_relaxed) &&
@@ -1118,6 +1159,11 @@ void ResetEnhancementsPage() {
     g_probeMaterials = false;
     g_combatLight = false;
     g_contactShadow = false;
+    g_rtShadows = false;
+    g_materialMaps = false;
+    g_rtAmbientOcclusion = false;
+    g_dynamicLights = false;
+    g_volumetricLighting = false;
     g_stageAtmosphere = false;
     g_pixelLighting = false;
     g_enhancedBloom = false;
@@ -1150,12 +1196,22 @@ void ResetEnhancementsPage() {
     userConfig.probeMaterials = false;
     userConfig.combatLight = false;
     userConfig.contactShadow = false;
+    userConfig.rtShadows = false;
+    userConfig.materialMaps = false;
+    userConfig.rtAmbientOcclusion = false;
+    userConfig.dynamicLights = false;
+    userConfig.volumetricLighting = false;
     userConfig.stageAtmosphere = false;
     RuntimeConfigFile::WriteSetting("video", "projected_caustics", "false");
     RuntimeConfigFile::WriteSetting("video", "surface_highlights", "false");
     RuntimeConfigFile::WriteSetting("video", "probe_materials", "false");
     RuntimeConfigFile::WriteSetting("video", "combat_light", "false");
     RuntimeConfigFile::WriteSetting("video", "contact_shadow", "false");
+    RuntimeConfigFile::WriteSetting("video", "rt_shadows", "false");
+    RuntimeConfigFile::WriteSetting("video", "material_maps", "false");
+    RuntimeConfigFile::WriteSetting("video", "rt_ambient_occlusion", "false");
+    RuntimeConfigFile::WriteSetting("video", "dynamic_lights", "false");
+    RuntimeConfigFile::WriteSetting("video", "volumetric_lighting", "false");
     RuntimeConfigFile::WriteSetting("video", "stage_atmosphere", "false");
     userConfig.pixelLighting = false;
     RuntimeConfigFile::WriteSetting("video", "per_pixel_lighting", "false");
@@ -1530,6 +1586,11 @@ void VisitEnhancementPreset(int tier, bool dlss, Visit visit) {
     visit(&GraphicsState::projectedCaustics, high);
     visit(&GraphicsState::probeMaterials, high);
     visit(&GraphicsState::contactShadow, high);
+    visit(&GraphicsState::rtShadows, high);
+    visit(&GraphicsState::materialMaps, medium);
+    visit(&GraphicsState::rtAmbientOcclusion, high);
+    visit(&GraphicsState::dynamicLights, medium);
+    visit(&GraphicsState::volumetricLighting, high);
     visit(&GraphicsState::strongBounce, high);
     visit(&GraphicsState::rayTracedGi, ultra);
     visit(&GraphicsState::retainCulledGi, ultra);
@@ -1617,6 +1678,21 @@ void BuildEnhancementsPage(ListView& v) {
              g_graphicsDraft.enhancementsEnabled ? 0u : game_ui::kRowDisabled);
     v.Toggle("Actor contact shadows", &g_graphicsDraft.contactShadow, false,
              "Softens contact with the ground beneath one active actor shadow.",
+             g_graphicsDraft.enhancementsEnabled ? 0u : game_ui::kRowDisabled);
+    v.Toggle("Ray-traced sun shadows", &g_graphicsDraft.rtShadows, true,
+             "Traces shadows from the stage's main light through the 3D scene, including scenery outside the view.",
+             g_graphicsDraft.enhancementsEnabled ? 0u : game_ui::kRowDisabled);
+    v.Toggle("HD material detail", &g_graphicsDraft.materialMaps, true,
+             "Normal, gloss and cavity maps for the HD world textures: surfaces catch light with real relief.",
+             g_graphicsDraft.enhancementsEnabled ? 0u : game_ui::kRowDisabled);
+    v.Toggle("Ray-traced ambient occlusion", &g_graphicsDraft.rtAmbientOcclusion, true,
+             "Darkens creases, corners and contact areas by tracing short rays against the scene geometry.",
+             g_graphicsDraft.enhancementsEnabled ? 0u : game_ui::kRowDisabled);
+    v.Toggle("Dynamic projectile lighting", &g_graphicsDraft.dynamicLights, true,
+             "Shots, lasers, muzzle flashes and explosions cast coloured light on nearby surfaces.",
+             g_graphicsDraft.enhancementsEnabled ? 0u : game_ui::kRowDisabled);
+    v.Toggle("Volumetric lighting", &g_graphicsDraft.volumetricLighting, true,
+             "Light scatters through the stage atmosphere: shadowed sun shafts and glowing haze around shots and blasts.",
              g_graphicsDraft.enhancementsEnabled ? 0u : game_ui::kRowDisabled);
     v.Toggle("Stage atmosphere", &g_graphicsDraft.stageAtmosphere, false,
              "Adds wavelength-dependent underwater absorption in Stage 2 and distance haze in Stage 5 using the original fog palette.",

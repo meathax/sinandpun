@@ -211,6 +211,20 @@ webgpu::upscale::Result dlss_dispatch(wgpu::CommandEncoder& encoder, const webgp
   const bool changedVelocity = g_dlss.hadVelocity != static_cast<bool>(params.velocity) ||
       (params.velocity && params.velocityRect != g_dlss.lastVelocityRect);
   params.reset = !g_dlss.wasActive || g_dlss.hadSeparateHud != separateHud || skippedHistory || changedVelocity;
+  if (static const bool mvDebug = std::getenv("SIN_MV_DEBUG") != nullptr; mvDebug) {
+    static uint32_t frames = 0, resets[5]{};
+    resets[0] += !g_dlss.wasActive;
+    resets[1] += g_dlss.hadSeparateHud != separateHud;
+    resets[2] += skippedHistory;
+    resets[3] += changedVelocity;
+    resets[4] += static_cast<bool>(params.velocity);
+    if (++frames % 60 == 0) {
+      std::fprintf(stderr, "[mv-dlss] resets inactive=%u hud=%u skipped=%u changed=%u velocity=%u vf=%llu pvf=%llu\n",
+                   resets[0], resets[1], resets[2], resets[3], resets[4],
+                   (unsigned long long)gx::g_velocityFrame, (unsigned long long)gx::g_presentedVelocityFrame);
+      std::fill(std::begin(resets), std::end(resets), 0u);
+    }
+  }
   webgpu::dlss::set_jitter_enabled(true, params.renderWidth, params.outputWidth);
   if (!webgpu::dlss::dispatch(encoder, params, g_dlss.output)) {
     g_dlss.wasActive = false;

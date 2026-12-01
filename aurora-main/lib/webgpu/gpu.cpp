@@ -29,6 +29,7 @@
 #include "dlss.hpp"
 #include "gpu_prof.hpp"
 #include "post_fx.hpp"
+#include "scene_fx.hpp"
 
 #ifdef WEBGPU_DAWN
 #include "../dawn/TracyPlatform.hpp"
@@ -293,7 +294,8 @@ fn trace_bounce(origin: vec3f, direction: vec3f, reach: f32, dim: vec2i) -> vec4
     // Off-screen or occluded surfaces retain their own material radiance.
     let normal = normalize(cross(tri.b-tri.a,tri.c-tri.a));
     let facing = abs(dot(normal,direction));
-    var light = vec3f(tri.red,tri.green,tri.blue) * (0.28+0.20*abs(normal.y));
+    // Scene FX tags object triangles with a negative red channel.
+    var light = vec3f(abs(tri.red),tri.green,tri.blue) * (0.28+0.20*abs(normal.y));
     let z = -worldHit.z;
     let ndc = vec2f(worldHit.x,-worldHit.y)*uniforms.projection.xy/max(z,1e-6)+uniforms.screen_center;
     if (z>0.0 && all(abs(ndc)<vec2f(1))) {
@@ -1096,6 +1098,9 @@ void create_resample_pipeline() {
   g_giTriangles = g_device.CreateBuffer(&triangleBuffer);
 }
 
+wgpu::Buffer gi_node_buffer() noexcept { return g_giNodes; }
+wgpu::Buffer gi_triangle_buffer() noexcept { return g_giTriangles; }
+
 wgpu::BindGroup create_copy_bind_group(const TextureWithSampler& source) {
   const std::array bindGroupEntries{
       wgpu::BindGroupEntry{
@@ -1653,6 +1658,7 @@ void shutdown() {
   g_resampleUniformEpoch.fetch_add(1, std::memory_order_acq_rel);
   post_fx::shutdown();
   gfx::gpu_synchronize();
+  scene_fx::shutdown();
   dlss::shutdown();
   gpu_prof::shutdown();
   g_CopyBindGroupLayout = {};

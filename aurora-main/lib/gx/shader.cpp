@@ -973,7 +973,8 @@ auto lighting_func(const ShaderConfig& config, const ColorChannelConfig& cc, u8 
           let v = -mv_pos * inverseSqrt(max(dot(mv_pos, mv_pos), 1e-10));
           let h = v + ldir;
           let nh = max(dot(mv_nrm, h * inverseSqrt(max(dot(h,h), 1e-10))), 0.0);
-          let materialHighlight = 0.16 * pow(nh, 32.0) * max(dot(ldir, mv_nrm), 0.0);)";
+          let materialHighlight = 0.16 * (0.4 + 1.6 * material_gloss) * pow(nh, mix(8.0, 72.0, material_gloss))
+                                  * max(dot(ldir, mv_nrm), 0.0);)";
   }
   // Accumulate and modulate in the hardware's 8-bit fixed point.
   const auto outputTarget = alpha ? fmt::format("{}.a", outVar) : outVar;
@@ -1010,7 +1011,8 @@ bool is_new_shader(gfx::ShaderRef hash) {
 } // namespace
 
 std::string build_shader_source(const ShaderConfig& config, DstAlphaMode dstAlphaMode,
-                                uint32_t normalAttachment, uint32_t velocityAttachment) noexcept {
+                                uint32_t normalAttachment, uint32_t velocityAttachment, bool velocityCoverage,
+                                bool opaqueSurface) noexcept {
   ZoneScoped;
   const auto hash = xxh3_hash(dstAlphaMode, xxh3_hash(normalAttachment, xxh3_hash(config)));
   const auto info = build_shader_info(config);
@@ -1248,7 +1250,8 @@ std::string build_shader_source(const ShaderConfig& config, DstAlphaMode dstAlph
     vtxOutAttrs += fmt::format("\n    @location({}) viewPosition: vec3f,", vtxOutIdx++);
     vtxXfrAttrsPre += "\n    out.viewPosition = mv_pos;";
     fragmentFnPre += "\n    let mv_pos = in.viewPosition;"
-                     "\n    let mv_nrm = in.mv_nrm * inverseSqrt(max(dot(in.mv_nrm, in.mv_nrm), 1e-20));";
+                     "\n    let mv_nrm = in.mv_nrm * inverseSqrt(max(dot(in.mv_nrm, in.mv_nrm), 1e-20));"
+                     "\n    let material_gloss = 0.375;\n    let material_cavity = 1.0;";
   }
   if (pixelLighting || info.sceneShading || (useNormalTarget && !info.lightingEnabled) || EnableNormalVisualization) {
     vtxOutAttrs += fmt::format("\n    @location({}) mv_nrm: vec3f,", vtxOutIdx++);
@@ -1934,6 +1937,104 @@ std::string build_shader_source(const ShaderConfig& config, DstAlphaMode dstAlph
         i, i * 2, i * 2 + 1);
   }
 
+  // HD material maps: the first sampled texture's normal/gloss/cavity map (binding 16, flat when the texture
+  // has none) perturbs the per-pixel lighting normal through a derivative tangent frame.
+  if (const auto lit = fragmentFnPre.find("\n    let material_gloss = 0.375;"); lit != std::string::npos && pixelLighting) {
+    int albedo = -1;
+    for (int i = 0; i < int(info.sampledTextures.size()) && albedo < 0; ++i)
+      if (info.sampledTextures.test(i)) albedo = i;
+    int coord = -1;
+    for (u32 s = 0; s < config.tevStageCount && albedo >= 0; ++s)
+      if (config.tevStages[s].texMapId == albedo && config.tevStages[s].texCoordId != GX_TEXCOORD_NULL) {
+        coord = config.tevStages[s].texCoordId;
+        break;
+      }
+    if (coord >= 0 && vtxOutAttrs.find(fmt::format(" tex{}_uv:", coord)) != std::string::npos) {
+      const float strength = config.attrs[GX_VA_PNMTXIDX].attrType != GX_NONE ? 0.35f : 1.0f;
+      texBindings += "\n@group(2) @binding(16)\nvar material_map: texture_2d<f32>;";
+      uniformPre += R"(
+fn material_normal(n: vec3f, p: vec3f, uv: vec2f, m: vec4f, strength: f32) -> vec3f {
+    let dp1 = dpdx(p);
+    let dp2 = dpdy(p);
+    let du1 = dpdx(uv);
+    let du2 = dpdy(uv);
+    let dp2perp = cross(dp2, n);
+    let dp1perp = cross(n, dp1);
+    let t = dp2perp*du1.x + dp1perp*du2.x;
+    let b = dp2perp*du1.y + dp1perp*du2.y;
+    let scale = inverseSqrt(max(max(dot(t,t), dot(b,b)), 1e-30));
+    let xy = (m.rg*2.0-1.0)*strength;
+    let nt = vec3f(xy, sqrt(max(1.0-dot(xy,xy), 0.0)));
+    let r = t*scale*nt.x + b*scale*nt.y + n*nt.z;
+    return r*inverseSqrt(max(dot(r,r),1e-20));
+}
+)";
+      const auto line = fragmentFnPre.rfind("\n    let mv_nrm = in.mv_nrm", lit);
+      const auto end = fragmentFnPre.find("let material_cavity = 1.0;", lit) + sizeof("let material_cavity = 1.0;") - 1;
+      fragmentFnPre.replace(line, end - line, fmt::format(R"(
+    let mv_nrm_geo = in.mv_nrm * inverseSqrt(max(dot(in.mv_nrm, in.mv_nrm), 1e-20));
+    let material_raw = textureSample(material_map, tex{0}_samp, in.tex{1}_uv.xy);
+    let material_sample = {3};
+    let mv_nrm = material_normal(mv_nrm_geo, mv_pos, in.tex{1}_uv.xy, material_sample, {2:.2f});
+    let material_gloss = material_sample.b;
+    let material_cavity = material_sample.a;)", albedo, coord, strength,
+          [] { const char* v = std::getenv("SIN_MATERIAL_SPLIT"); return v && *v == '1'; }()
+              ? "select(material_raw, vec4f(0.5, 0.5, 0.375, 1.0), in.pos.x < 0.5*ubuf.render_viewport_size.x)"
+              : "material_raw"));
+      fragmentFn += "\n    prev = vec4f(prev.rgb * mix(1.0, material_cavity, 0.7), prev.a);";
+    }
+  }
+  // Unlit (baked) opaque scenery: relief from the material normal relative to the geometric normal under a
+  // fixed overhead key light, plus cavity. Brightens bumps facing the light and darkens the far sides only by
+  // the difference, so the authored lighting level is kept.
+  if (opaqueSurface && fragmentFnPre.find("material_sample") == std::string::npos &&
+      config.attrs[GX_VA_PNMTXIDX].attrType == GX_NONE && vtxXfrAttrsPre.find("var mv_pos") != std::string::npos) {
+    int albedo = -1;
+    for (int i = 0; i < int(info.sampledTextures.size()) && albedo < 0; ++i)
+      if (info.sampledTextures.test(i)) albedo = i;
+    int coord = -1;
+    for (u32 s = 0; s < config.tevStageCount && albedo >= 0; ++s)
+      if (config.tevStages[s].texMapId == albedo && config.tevStages[s].texCoordId != GX_TEXCOORD_NULL) {
+        coord = config.tevStages[s].texCoordId;
+        break;
+      }
+    if (coord >= 0 && vtxOutAttrs.find(fmt::format(" tex{}_uv:", coord)) != std::string::npos) {
+      texBindings += "\n@group(2) @binding(16)\nvar material_map: texture_2d<f32>;";
+      vtxOutAttrs += fmt::format("\n    @location({}) relief_pos: vec3f,", vtxOutIdx++);
+      vtxXfrAttrs += "\n    out.relief_pos = mv_pos.xyz;";
+      uniformPre += R"(
+fn relief_shade(p: vec3f, uv: vec2f, m: vec4f) -> f32 {
+    let dp1 = dpdx(p);
+    let dp2 = dpdy(p);
+    var n = cross(dp1, dp2);
+    n = n*inverseSqrt(max(dot(n,n),1e-30));
+    n = select(n, -n, dot(n, -p) < 0.0);
+    let du1 = dpdx(uv);
+    let du2 = dpdy(uv);
+    let dp2perp = cross(dp2, n);
+    let dp1perp = cross(n, dp1);
+    let t = dp2perp*du1.x + dp1perp*du2.x;
+    let b = dp2perp*du1.y + dp1perp*du2.y;
+    let scale = inverseSqrt(max(max(dot(t,t), dot(b,b)), 1e-30));
+    let xy = m.rg*2.0-1.0;
+    let nt = vec3f(xy, sqrt(max(1.0-dot(xy,xy), 0.0)));
+    let r = t*scale*nt.x + b*scale*nt.y + n*nt.z;
+    let nm = r*inverseSqrt(max(dot(r,r),1e-20));
+    let l = vec3f(0.32, 0.82, 0.47);
+    let relief = clamp(1.0 + 0.9*(dot(nm,l) - dot(n,l)), 0.65, 1.35);
+    return relief * mix(1.0, m.a, 0.5);
+}
+)";
+      fragmentFnPre += fmt::format(R"(
+    let relief = relief_shade(in.relief_pos, in.tex{1}_uv.xy, {2});)", albedo, coord,
+          [] { const char* v = std::getenv("SIN_MATERIAL_SPLIT"); return v && *v == '1'; }()
+              ? fmt::format("select(textureSample(material_map, tex{0}_samp, in.tex{1}_uv.xy), vec4f(0.5,0.5,0.375,1.0), "
+                            "in.pos.x < 0.5*ubuf.render_viewport_size.x)", albedo, coord)
+              : fmt::format("textureSample(material_map, tex{0}_samp, in.tex{1}_uv.xy)", albedo, coord));
+      fragmentFn += "\n    prev = vec4f(prev.rgb * relief, prev.a);";
+    }
+  }
+
   if (config.sharpHud) {
     // HUD texture reconstruction for magnified 2D art (text, icons, reticles). The GX texture is still
     // sampled normally; where it is magnified, its alpha silhouette is rebuilt as an isocontour of the
@@ -2098,9 +2199,14 @@ fn previous_clip(vertex: u32, current: vec4f) -> vec4f {
     return current;
 }
 )";
-    vtxOutAttrs += fmt::format("\n    @location({}) before: vec4f, @location({}) now: vec4f,",
-                               vtxOutIdx, vtxOutIdx + 1);
+    vtxOutAttrs += fmt::format("\n    @location({}) before: vec4f, @location({}) now: vec4f,"
+                               "\n    @location({}) @interpolate(flat) screen_space: u32,",
+                               vtxOutIdx, vtxOutIdx + 1, vtxOutIdx + 2);
     vtxXfrAttrs += "\n    out.now = out.pos;";
+    // Orthographic (screen-space) draws: EFB-copy composites, overlays, HUD. They have no scene motion of their
+    // own and must keep the velocity of the 3D surface underneath; a full-screen composite quad otherwise
+    // overwrites the whole frame with zero motion. An orthographic projection has (0,0,0,1) as its w column.
+    vtxXfrAttrs += "\n    out.screen_space = select(0u, 1u, all(ubuf.proj[3] == vec4f(0.0, 0.0, 0.0, 1.0)));";
     if (config.lineMode == 0) {
       vtxXfrAttrs += "\n    out.before = previous_clip(vidx, out.pos);";
     } else if (config.lineMode == 3) {
@@ -2118,9 +2224,12 @@ fn previous_clip(vertex: u32, current: vec4f) -> vec4f {
     let old = select(oldA, oldB, use_b);
     out.before = vec4f(old.xy + oldOffset * old.w, old.zw);)";
     }
-      fragmentReturn.insert(fragmentReturn.rfind("return out;"), R"(
-    out.velocity = raster_velocity(in.before, in.now, ubuf.render_viewport_size, prev.a);
-    )");
+    // Alpha is the velocity write weight (the target always blends SrcAlpha/OneMinusSrcAlpha): 1 replaces,
+    // alpha-composited layers blend by coverage, screen-space draws keep the motion underneath.
+    fragmentReturn.insert(fragmentReturn.rfind("return out;"), fmt::format(R"(
+    out.velocity = raster_velocity(in.before, in.now, ubuf.render_viewport_size, {});
+    out.velocity.a = select(out.velocity.a, 0.0, in.screen_space != 0u);
+    )", velocityCoverage ? "clamp(prev.a, 0.0, 1.0)" : "1.0"));
   }
   if (info.usesZTexture) {
     const std::string depthValue = UseReversedZ ? "1.0 - zDepth" : "zDepth";
@@ -2560,7 +2669,7 @@ void clear_shader_module_cache() {
 }
 
 wgpu::ShaderModule build_shader(const ShaderConfig& config, const gfx::RenderTargetLayout& layout,
-                                DstAlphaMode dstAlphaMode) noexcept {
+                                DstAlphaMode dstAlphaMode, bool velocityCoverage, bool opaqueSurface) noexcept {
   ZoneScoped;
   uint32_t normalAttachment = UINT32_MAX, velocityAttachment = UINT32_MAX;
   for (uint32_t i = 0; i < layout.colorAttachmentCount; ++i) {
@@ -2575,6 +2684,9 @@ wgpu::ShaderModule build_shader(const ShaderConfig& config, const gfx::RenderTar
   key.append(reinterpret_cast<const char*>(&velocityAttachment), sizeof(velocityAttachment));
   key.append(reinterpret_cast<const char*>(&normalAttachment), sizeof(normalAttachment));
   key.append(reinterpret_cast<const char*>(&dstAlphaMode), sizeof(dstAlphaMode));
+  if (velocityAttachment == UINT32_MAX) velocityCoverage = false;
+  key.push_back(velocityCoverage ? '1' : '0');
+  key.push_back(opaqueSurface ? '1' : '0');
   std::promise<wgpu::ShaderModule> promise;
   std::shared_future<wgpu::ShaderModule> shared;
   bool create = false;
@@ -2595,8 +2707,17 @@ wgpu::ShaderModule build_shader(const ShaderConfig& config, const gfx::RenderTar
 
     return shared.get();
   }
-  const auto shaderSource = build_shader_source(config, dstAlphaMode, normalAttachment, velocityAttachment);
+  const auto shaderSource = build_shader_source(config, dstAlphaMode, normalAttachment, velocityAttachment, velocityCoverage,
+                                                  opaqueSurface);
   const auto hash = xxh3_hash(dstAlphaMode, xxh3_hash(normalAttachment, xxh3_hash(config)));
+  if (static const char* dump = std::getenv("SIN_SHADER_DUMP"); dump && velocityAttachment != UINT32_MAX) {
+    static std::atomic<int> dumped{0};
+    if (dumped.fetch_add(1) < 4)
+      if (auto* f = std::fopen(fmt::format("{}-{:x}.wgsl", dump, hash).c_str(), "wb")) {
+        std::fwrite(shaderSource.data(), 1, shaderSource.size(), f);
+        std::fclose(f);
+      }
+  }
   wgpu::ShaderSourceWGSL wgslDescriptor{};
   wgslDescriptor.code = shaderSource.c_str();
   const auto label = fmt::format("GX Shader {:x}", hash);

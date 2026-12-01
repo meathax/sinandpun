@@ -798,7 +798,7 @@ bool create_instance(const DispatchParams& p) {
   const auto rt = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
   const bool ok =
       make_shared_tex(inst->color, p.renderWidth, p.renderHeight, DXGI_FORMAT_R8G8B8A8_UNORM, wgpu::TextureFormat::RGBA8Unorm,
-                      U::RenderAttachment | U::TextureBinding, rt, "DLSS color") &&
+                      U::RenderAttachment | U::TextureBinding | U::CopySrc, rt, "DLSS color") &&
       make_shared_tex(inst->depth, p.renderWidth, p.renderHeight, DXGI_FORMAT_R32_FLOAT, wgpu::TextureFormat::R32Float,
                       U::RenderAttachment, rt, "DLSS depth") &&
       make_shared_tex(inst->mv, p.renderWidth, p.renderHeight, DXGI_FORMAT_R16G16_FLOAT, wgpu::TextureFormat::RG16Float,
@@ -1159,35 +1159,44 @@ bool dispatch(wgpu::CommandEncoder& encoder, const DispatchParams& p, Output& ou
   inst.prevJitter[1] = jy;
 
   static const char* motionCapture = std::getenv("SIN_DLSS_CAPTURE_MOTION");
-  wgpu::Buffer motionReadback;
+  // Motion audit: colour + velocity + jitter of two consecutive DLSS inputs every 120 frames,
+  // so tools/mv_audit.py can warp frame N-1 by the vectors and measure reprojection error.
+  wgpu::Buffer motionReadback, colorReadback;
   const uint32_t pitch = (inst.rw * 4 + 255) & ~255u;
-  if (motionCapture && *motionCapture && p.velocity && g_rt.frameIndex % 120 == 0) {
+  if (motionCapture && *motionCapture && p.velocity && g_rt.frameIndex % 120 < 2) {
     const wgpu::BufferDescriptor desc{.label = "GX motion readback",
         .usage = wgpu::BufferUsage::MapRead | wgpu::BufferUsage::CopyDst, .size = uint64_t(pitch) * inst.rh};
     motionReadback = g_rt.dawn.CreateBuffer(&desc);
-    const wgpu::TexelCopyTextureInfo src{.texture = inst.mv.texture};
-    const wgpu::TexelCopyBufferInfo dst{.layout = {.bytesPerRow = pitch}, .buffer = motionReadback};
+    colorReadback = g_rt.dawn.CreateBuffer(&desc);
+    const wgpu::TexelCopyBufferInfo dstMv{.layout = {.bytesPerRow = pitch}, .buffer = motionReadback};
+    const wgpu::TexelCopyBufferInfo dstColor{.layout = {.bytesPerRow = pitch}, .buffer = colorReadback};
     const wgpu::Extent3D extent{inst.rw, inst.rh, 1};
-    encoder.CopyTextureToBuffer(&src, &dst, &extent);
+    const wgpu::TexelCopyTextureInfo srcMv{.texture = inst.mv.texture};
+    const wgpu::TexelCopyTextureInfo srcColor{.texture = inst.color.texture};
+    encoder.CopyTextureToBuffer(&srcMv, &dstMv, &extent);
+    encoder.CopyTextureToBuffer(&srcColor, &dstColor, &extent);
   }
   const wgpu::CommandBufferDescriptor cbd{.label = "DLSS input command buffer"};
   const auto buffer = encoder.Finish(&cbd);
   g_rt.dawnQueue.Submit(1, &buffer);
   encoder = g_rt.dawn.CreateCommandEncoder();
 
-  if (motionReadback) {
+  for (auto [readback, ext] : {std::pair{motionReadback, ".rg16f"}, std::pair{colorReadback, ".rgba8"}}) {
+    if (!readback) continue;
     const auto width = inst.rw, height = inst.rh, frame = g_rt.frameIndex;
-    motionReadback.MapAsync(wgpu::MapMode::Read, 0, uint64_t(pitch) * height, wgpu::CallbackMode::AllowProcessEvents,
-        [motionReadback,width,height,pitch,frame](wgpu::MapAsyncStatus status, wgpu::StringView) {
+    char tag[64];
+    std::snprintf(tag, sizeof tag, "-j%+.4f%+.4f", jx, jy);
+    const std::string path = std::string(motionCapture) + "-" + std::to_string(frame) + "-" + std::to_string(width) +
+                             "x" + std::to_string(height) + tag + ext;
+    readback.MapAsync(wgpu::MapMode::Read, 0, uint64_t(pitch) * height, wgpu::CallbackMode::AllowProcessEvents,
+        [readback,width,height,pitch,path](wgpu::MapAsyncStatus status, wgpu::StringView) {
           if (status != wgpu::MapAsyncStatus::Success) return;
-          const std::string path = std::string(motionCapture) + "-" + std::to_string(frame) + "-" +
-                                   std::to_string(width) + "x" + std::to_string(height) + ".rg16f";
           if (auto* file = std::fopen(path.c_str(),"wb")) {
-            const auto* bytes = static_cast<const uint8_t*>(motionReadback.GetConstMappedRange());
+            const auto* bytes = static_cast<const uint8_t*>(readback.GetConstMappedRange());
             for (uint32_t y = 0; y < height; ++y) std::fwrite(bytes + y*pitch,4,width,file);
             std::fclose(file);
           }
-          motionReadback.Unmap();
+          readback.Unmap();
         });
   }
   std::vector<FenceWait> waits;

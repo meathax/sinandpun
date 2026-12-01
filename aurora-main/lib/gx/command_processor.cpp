@@ -22,6 +22,7 @@
 #include <cstdint>
 #include <cstring>
 #include <span>
+#include <map>
 #include <vector>
 
 namespace aurora::gx::fifo {
@@ -677,11 +678,20 @@ static void push_gx_draw(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, gfx::Rang
     instanceCount = vtxCount;
   }
   reset_decoded_chunk();
-  if (aurora_ray_traced_gi_enabled() && state.projType == GX_PERSPECTIVE && state.depthCompare &&
+  if ((aurora_ray_traced_gi_enabled() || webgpu::scene_fx::needs_geometry()) && state.projType == GX_PERSPECTIVE && state.depthCompare &&
       state.depthUpdate && state.colorUpdate && state.blendMode == GX_BM_NONE) {
     record_ray_trace_geometry(cache.config.shaderConfig, prim, sourceVertices, vtxCount);
   }
   end_velocity_batch();
+  // Additive perspective glows (shots, lasers, explosions) become dynamic lights for Scene FX.
+  if (state.projType == GX_PERSPECTIVE && state.blendMode == GX_BM_BLEND && state.blendFacDst == GX_BL_ONE &&
+      state.colorUpdate && !gfx::is_offscreen() && webgpu::scene_fx::lights_enabled())
+    record_emissive_light(cache.config.shaderConfig, prim, sourceVertices, vtxCount);
+  // Ray-traced shadows replace the game's projected blob shadows (dark alpha decals on the ground).
+  const bool shadowDecal = webgpu::scene_fx::shadows_enabled() && state.projType == GX_PERSPECTIVE &&
+      state.blendMode == GX_BM_BLEND && state.blendFacSrc == GX_BL_SRCALPHA && state.blendFacDst == GX_BL_INVSRCALPHA &&
+      state.depthCompare && !state.depthUpdate && state.colorUpdate && !gfx::is_offscreen() &&
+      is_shadow_decal(cache.config.shaderConfig, sourceVertices, vtxCount);
   NativeSceneDraw* scene = nullptr;
   const bool wantVelocity = velocity_capture_enabled() && state.colorUpdate && !gfx::is_offscreen() &&
                             (!directParticles || state.projType == GX_ORTHOGRAPHIC);
@@ -708,7 +718,7 @@ static void push_gx_draw(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, gfx::Rang
       .immediateData = immediates,
       .vtxCount = vtxCount,
       .indexCount = numIndices,
-      .instanceCount = instanceCount,
+      .instanceCount = shadowDecal ? 0u : instanceCount,
       .dstAlpha = state.dstAlpha,
   });
 }
@@ -800,7 +810,7 @@ static void draw_prim(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, ByteReader& 
       lastDraw->idxRange.size += idxRange.size;
     }
     reset_decoded_chunk();
-    if (aurora_ray_traced_gi_enabled() && g_gxState.projType == GX_PERSPECTIVE && g_gxState.depthCompare &&
+    if ((aurora_ray_traced_gi_enabled() || webgpu::scene_fx::needs_geometry()) && g_gxState.projType == GX_PERSPECTIVE && g_gxState.depthCompare &&
         g_gxState.depthUpdate && g_gxState.colorUpdate && g_gxState.blendMode == GX_BM_NONE) {
       record_ray_trace_geometry(sDrawCache.config.shaderConfig, prim, vertexData.data(), vtxCount);
     }

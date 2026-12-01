@@ -10,6 +10,10 @@ void begin_velocity_frame() noexcept;
 bool velocity_capture_enabled() noexcept;
 void append_velocity_chunk(const ShaderConfig&, GXPrimitive, const uint8_t*, uint16_t, uint32_t& base);
 void end_velocity_batch();
+// Turns an additive perspective glow draw into Scene FX point lights (one per sprite quad, at most 8).
+void record_emissive_light(const ShaderConfig& config, GXPrimitive prim, const uint8_t* vertices, uint16_t count) noexcept;
+// A translucent decal whose combined colour is (near) black: the game's projected actor shadow.
+bool is_shadow_decal(const ShaderConfig& config, const uint8_t* vertices, uint16_t count) noexcept;
 uint32_t record_previous_clip(const ShaderConfig&, GXPrimitive, const uint8_t*, uint16_t,
                               const Mat4x4<float>&, HashType material);
 bool native_scene_enabled() noexcept;

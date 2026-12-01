@@ -1,3 +1,5 @@
+#include <array>
+#include <cmath>
 #include "resources.hpp"
 #include "recording.hpp"
 
@@ -97,6 +99,61 @@ u16 wgpu_aniso(GXAnisotropy aniso) {
 }
 } // namespace
 
+// Samples at most ~4096 texels (or 4x4 blocks) of mip 0.
+static void update_average_color(TextureRef& ref, ArrayRef<uint8_t> data) noexcept {
+  const uint32_t w = ref.size.width, h = ref.size.height;
+  double r = 0, g = 0, b = 0, a = 0, weight = 0;
+  size_t count = 0;
+  const auto add = [&](double cr, double cg, double cb, double ca) {
+    r += cr * ca; g += cg * ca; b += cb * ca; a += ca; weight += ca; ++count;
+  };
+  const auto rgb565 = [](uint16_t c, double out[3]) {
+    out[0] = ((c >> 11) & 31) / 31.0; out[1] = ((c >> 5) & 63) / 63.0; out[2] = (c & 31) / 31.0;
+  };
+  switch (ref.format) {
+  case wgpu::TextureFormat::RGBA8Unorm:
+  case wgpu::TextureFormat::R8Unorm:
+  case wgpu::TextureFormat::RG8Unorm: {
+    const uint32_t bpp = ref.format == wgpu::TextureFormat::RGBA8Unorm ? 4 : ref.format == wgpu::TextureFormat::RG8Unorm ? 2 : 1;
+    if (data.size() < size_t(w) * h * bpp) return;
+    const uint32_t step = std::max(1u, uint32_t(std::sqrt(double(w) * h / 4096.0)));
+    for (uint32_t y = 0; y < h; y += step)
+      for (uint32_t x = 0; x < w; x += step) {
+        const uint8_t* p = data.data() + (size_t(y) * w + x) * bpp;
+        if (bpp == 4) add(p[0] / 255.0, p[1] / 255.0, p[2] / 255.0, p[3] / 255.0);
+        else if (bpp == 2) add(p[0] / 255.0, p[0] / 255.0, p[0] / 255.0, p[1] / 255.0);
+        else add(p[0] / 255.0, p[0] / 255.0, p[0] / 255.0, 1.0);
+      }
+    break;
+  }
+  case wgpu::TextureFormat::BC1RGBAUnorm:
+  case wgpu::TextureFormat::BC3RGBAUnorm: {
+    const uint32_t bw = (w + 3) / 4, bh = (h + 3) / 4;
+    const uint32_t blockSize = ref.format == wgpu::TextureFormat::BC1RGBAUnorm ? 8 : 16;
+    if (data.size() < size_t(bw) * bh * blockSize) return;
+    const uint32_t step = std::max(1u, uint32_t(std::sqrt(double(bw) * bh / 4096.0)));
+    for (uint32_t y = 0; y < bh; y += step)
+      for (uint32_t x = 0; x < bw; x += step) {
+        const uint8_t* p = data.data() + (size_t(y) * bw + x) * blockSize;
+        double alpha = 1.0;
+        if (blockSize == 16) { alpha = (p[0] + p[1]) / 510.0; p += 8; }
+        const uint16_t c0 = uint16_t(p[0] | (p[1] << 8)), c1 = uint16_t(p[2] | (p[3] << 8));
+        double e0[3], e1[3];
+        rgb565(c0, e0);
+        rgb565(c1, e1);
+        add(0.5 * (e0[0] + e1[0]), 0.5 * (e0[1] + e1[1]), 0.5 * (e0[2] + e1[2]), alpha);
+      }
+    break;
+  }
+  default:
+    return;
+  }
+  if (count == 0) return;
+  const double norm = weight > 1e-6 ? 1.0 / weight : 0.0;
+  ref.averageColor = {float(r * norm), float(g * norm), float(b * norm), float(a / double(count))};
+  ref.hasAverageColor = true;
+}
+
 TextureHandle new_static_texture_2d(uint32_t width, uint32_t height, uint32_t mips, u32 format, ArrayRef<uint8_t> data,
                                     bool tlut, const char* label) noexcept {
   ZoneScoped;
@@ -118,6 +175,7 @@ TextureHandle new_static_texture_2d(uint32_t width, uint32_t height, uint32_t mi
       ref.hasArbitraryMips = converted.hasArbitraryMips;
     }
   }
+  if (!tlut) update_average_color(ref, data);
 
   uint32_t offset = 0;
   for (uint32_t mip = 0; mip < mips; ++mip) {
@@ -267,6 +325,7 @@ void write_texture(TextureRef& ref, ArrayRef<uint8_t> data) noexcept {
       data = converted.data;
     }
   }
+  update_average_color(ref, data);
 
   uint32_t offset = 0;
   for (uint32_t mip = 0; mip < ref.mipCount; ++mip) {

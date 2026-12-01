@@ -1,6 +1,7 @@
 #pragma once
 
 #include "types.hpp"
+#include "../webgpu/scene_fx.hpp"
 #include "pixel_perfect.hpp"
 
 #include <cstddef>
@@ -140,6 +141,9 @@ void resolve_pass_into(TextureHandle texture, ClipRect rect, bool clearColor, bo
 // Returns true for a candidate HUD draw that may need a presentation pipeline.
 std::vector<webgpu::rtgi::Triangle>* ray_trace_geometry() noexcept;
 bool note_projection_draw(bool orthographic) noexcept;
+// An additive glow (shot, laser, muzzle flash, explosion) seen this frame; Scene FX lights the next frame's
+// main pass with the strongest ones. Position is GX view space.
+void note_emissive_light(const webgpu::scene_fx::PointLight& light) noexcept;
 void capture_pixel_perfect_gui_scene(const ClipRect& source, const wgpu::Extent3D& destination,
                                      const std::array<u32, 3>& filter);
 PixelPerfectGuiPresent pixel_perfect_gui_present() noexcept;
