@@ -39,7 +39,7 @@ struct alignas(16) GpuLight {
 struct alignas(16) Uniforms {
   float size[4];       // full w, h, half w, half h
   float projection[4]; // GX projection terms (see gpu.cpp eye_depth/eye_position)
-  float center[4];     // screen center xy, frame counter, unused
+  float center[4];     // screen center xy, authored fog present, split-screen QA
   float sunDir[4];     // view space towards light, w = shadow strength (0 = off)
   float sunColor[4];   // rgb, w = AO strength (0 = off)
   float fogColor[4];   // rgb, w = volumetric strength (0 = off)
@@ -94,7 +94,8 @@ fn tri_hit(o: vec3f, d: vec3f, t: Tri) -> f32 {
     return dot(ac,q)/det;
 }
 // Closest hit distance along d (unit) within reach, or reach when nothing is hit.
-fn trace(o: vec3f, d: vec3f, reach: f32, any_hit: bool) -> f32 {
+// skip_objects ignores actor/prop triangles (negative red), leaving only scenery.
+fn trace(o: vec3f, d: vec3f, reach: f32, any_hit: bool, skip_objects: bool) -> f32 {
     let inv = 1.0/select(d,vec3f(1e-7),abs(d)<vec3f(1e-7));
     var best = reach;
     var id = 0u;
@@ -109,7 +110,9 @@ fn trace(o: vec3f, d: vec3f, reach: f32, any_hit: bool) -> f32 {
             id = n.escape;
         } else {
             for (var j=0u; j<(n.leaf & 7u); j++) {
-                let t = tri_hit(o,d,tris[(n.leaf >> 3u)+j]);
+                let tri = tris[(n.leaf >> 3u)+j];
+                if (skip_objects && tri.red < 0.0) { continue; }
+                let t = tri_hit(o,d,tri);
                 if (t > 0.0 && t < best) {
                     best = t;
                     if (any_hit) { return best; }
@@ -205,9 +208,15 @@ fn depth_normal(p: vec2i, c: vec3f) -> vec3f {
     let tangent = normalize(cross(select(vec3f(0,1,0),vec3f(1,0,0),abs(n.y)>0.9),n));
     let bitangent = cross(n,tangent);
     let origin = c + n*max(0.012, z*0.0015);
+    // Actors and props (object triangles) keep their authored shading: their low-poly shells, hair cards and
+    // each other would otherwise print hard blotches on skin and cloth. They still cast onto scenery, and
+    // scenery still grounds them through ambient occlusion. A short primary-ray probe finds the tag.
+    let view = normalize(c);
+    let probe = max(0.05, z*0.004);
+    let actor = trace_shadow(c - view*probe, view, 2.0*probe, 0.0);
     var sun = 1.0;
     var ndl = 0.0;
-    if (u.sun_dir.w > 0.0) {
+    if (u.sun_dir.w > 0.0 && !actor) {
         let l = normalize(u.sun_dir.xyz);
         ndl = dot(n,l);
         if (ndl > 0.0) {
@@ -231,7 +240,7 @@ fn depth_normal(p: vec2i, c: vec3f) -> vec3f {
         let r = sqrt(r2);
         let d = normalize(tangent*cos(a)*r + bitangent*sin(a)*r + n*sqrt(1.0-r2));
         let reach = clamp(z*0.06, 0.25, 60.0);
-        let t = trace(origin, d, reach, false);
+        let t = trace(origin, d, reach, false, actor);
         ambient = smoothstep(0.0, 1.0, t/reach);
     }
     return vec4f(sun, ambient, clamp(ndl,0.0,1.0), 1.0);
@@ -367,11 +376,12 @@ fn phase_hg(c: f32, g: f32) -> f32 {
     let density = u.fog_params.z * exp(-max(height,0.0)*u.fog_params.w);
     // Ambient in-scatter equals the authored fog colour, so haze converges to the game's own fog instead
     // of darkening; sun shafts and glow halos are added on top.
-    var light = u.fog_color.rgb * 0.4;
+    // Only where the game authored fog (center.z): an unfogged scene gets shafts and halos, not invented haze.
+    var light = u.fog_color.rgb * 0.4 * u.center.z;
     if (u.sun_dir.w > 0.0 || u.sun_color.x+u.sun_color.y+u.sun_color.z > 0.0) {
         let l = normalize(u.sun_dir.xyz);
         let reach = clamp(z*6.0, 300.0, 8000.0);
-        let visible = select(1.0, 0.0, trace(p, l, reach, true) < reach);
+        let visible = select(1.0, 0.0, trace(p, l, reach, true, false) < reach);
         light += u.sun_color.rgb * visible * phase_hg(dot(-view,l), 0.6) * 2.2;
     }
     let count = u32(u.up.w);
@@ -406,7 +416,7 @@ fn phase_hg(c: f32, g: f32) -> f32 {
         let added = scatter*u.fog_color.w;
         let m = max(added.r, max(added.g, added.b));
         let compressed = added * select(1.0, (0.3 + (m-0.3)/(1.0+2.0*(m-0.3)))/max(m,1e-5), m > 0.3);
-        textureStore(dst, vec3u(id.xy, s), vec4f(compressed, mix(1.0, transmittance, u.fog_color.w)));
+        textureStore(dst, vec3u(id.xy, s), vec4f(compressed, mix(1.0, transmittance, u.fog_color.w*u.center.z)));
     }
 }
 )";
@@ -597,7 +607,8 @@ const TextureWithSampler& apply(const wgpu::CommandEncoder& encoder, const Textu
     std::memcpy(un.projection, projection.data(), sizeof(un.projection));
     un.center[0] = screenCenter[0];
     un.center[1] = screenCenter[1];
-    un.center[2] = float(g.frame++ & 3u);
+    ++g.frame;
+    un.center[2] = frame.fogValid ? 1.f : 0.f; // authored fog present: ambient haze and extinction allowed
     static const bool split = [] { const char* v = std::getenv("SIN_SCENEFX_SPLIT"); return v && *v == '1'; }();
     un.center[3] = split ? 1.f : 0.f;
     // Stage light: authored GX directional light when the main pass used one, else a high default.
