@@ -313,7 +313,6 @@ bool g_surfaceHighlights = RuntimeConfigFile::SurfaceHighlights();
 bool g_probeMaterials = RuntimeConfigFile::ProbeMaterials();
 bool g_combatLight = RuntimeConfigFile::CombatLight();
 bool g_contactShadow = RuntimeConfigFile::ContactShadow();
-bool g_rtShadows = RuntimeConfigFile::RtShadows();
 bool g_materialMaps = RuntimeConfigFile::MaterialMaps();
 bool g_rtAmbientOcclusion = RuntimeConfigFile::RtAmbientOcclusion();
 bool g_dynamicLights = RuntimeConfigFile::DynamicLights();
@@ -384,7 +383,6 @@ void ApplyUpscaler() {
     aurora_set_probe_materials(g_enhancementsEnabled && g_probeMaterials);
     aurora_set_combat_light(g_enhancementsEnabled && g_combatLight);
     aurora_set_contact_shadow(g_enhancementsEnabled && g_contactShadow);
-    aurora_set_rt_shadows(g_enhancementsEnabled && g_rtShadows);
     aurora_set_material_maps(g_enhancementsEnabled && g_materialMaps);
     aurora_set_rt_ambient_occlusion(g_enhancementsEnabled && g_rtAmbientOcclusion);
     aurora_set_dynamic_lights(g_enhancementsEnabled && g_dynamicLights);
@@ -503,7 +501,6 @@ struct GraphicsState {
     bool probeMaterials = g_probeMaterials;
     bool combatLight = g_combatLight;
     bool contactShadow = g_contactShadow;
-    bool rtShadows = g_rtShadows;
     bool materialMaps = g_materialMaps;
     bool rtAmbientOcclusion = g_rtAmbientOcclusion;
     bool dynamicLights = g_dynamicLights;
@@ -557,7 +554,6 @@ GraphicsState CurrentGraphicsState() {
         .probeMaterials = g_probeMaterials,
         .combatLight = g_combatLight,
         .contactShadow = g_contactShadow,
-        .rtShadows = g_rtShadows,
         .materialMaps = g_materialMaps,
         .rtAmbientOcclusion = g_rtAmbientOcclusion,
         .dynamicLights = g_dynamicLights,
@@ -658,7 +654,6 @@ void ApplyGraphicsLive(GraphicsState next) {
     g_probeMaterials = next.probeMaterials;
     g_combatLight = next.combatLight;
     g_contactShadow = next.contactShadow;
-    g_rtShadows = next.rtShadows;
     g_materialMaps = next.materialMaps;
     g_rtAmbientOcclusion = next.rtAmbientOcclusion;
     g_dynamicLights = next.dynamicLights;
@@ -738,7 +733,6 @@ void PersistGraphics(const GraphicsState& state) {
     userConfig.probeMaterials = state.probeMaterials;
     userConfig.combatLight = state.combatLight;
     userConfig.contactShadow = state.contactShadow;
-    userConfig.rtShadows = state.rtShadows;
     userConfig.materialMaps = state.materialMaps;
     userConfig.rtAmbientOcclusion = state.rtAmbientOcclusion;
     userConfig.dynamicLights = state.dynamicLights;
@@ -749,7 +743,6 @@ void PersistGraphics(const GraphicsState& state) {
     RuntimeConfigFile::WriteSetting("video", "probe_materials", state.probeMaterials ? "true" : "false");
     RuntimeConfigFile::WriteSetting("video", "combat_light", state.combatLight ? "true" : "false");
     RuntimeConfigFile::WriteSetting("video", "contact_shadow", state.contactShadow ? "true" : "false");
-    RuntimeConfigFile::WriteSetting("video", "rt_shadows", state.rtShadows ? "true" : "false");
     RuntimeConfigFile::WriteSetting("video", "material_maps", state.materialMaps ? "true" : "false");
     RuntimeConfigFile::WriteSetting("video", "rt_ambient_occlusion", state.rtAmbientOcclusion ? "true" : "false");
     RuntimeConfigFile::WriteSetting("video", "dynamic_lights", state.dynamicLights ? "true" : "false");
@@ -819,7 +812,6 @@ bool GraphicsDraftDirty() {
              g_graphicsDraft.probeMaterials == g_probeMaterials &&
              g_graphicsDraft.combatLight == g_combatLight &&
              g_graphicsDraft.contactShadow == g_contactShadow &&
-             g_graphicsDraft.rtShadows == g_rtShadows &&
              g_graphicsDraft.materialMaps == g_materialMaps &&
              g_graphicsDraft.rtAmbientOcclusion == g_rtAmbientOcclusion &&
              g_graphicsDraft.dynamicLights == g_dynamicLights &&
@@ -1153,7 +1145,6 @@ void ResetEnhancementsPage() {
     g_probeMaterials = false;
     g_combatLight = true;
     g_contactShadow = false;
-    g_rtShadows = false;
     g_materialMaps = true;
     g_rtAmbientOcclusion = false;
     g_dynamicLights = true;
@@ -1181,7 +1172,6 @@ void ResetEnhancementsPage() {
     userConfig.probeMaterials = false;
     userConfig.combatLight = true;
     userConfig.contactShadow = false;
-    userConfig.rtShadows = false;
     userConfig.materialMaps = true;
     userConfig.rtAmbientOcclusion = false;
     userConfig.dynamicLights = true;
@@ -1192,7 +1182,6 @@ void ResetEnhancementsPage() {
     RuntimeConfigFile::WriteSetting("video", "probe_materials", "false");
     RuntimeConfigFile::WriteSetting("video", "combat_light", "true");
     RuntimeConfigFile::WriteSetting("video", "contact_shadow", "false");
-    RuntimeConfigFile::WriteSetting("video", "rt_shadows", "false");
     RuntimeConfigFile::WriteSetting("video", "material_maps", "true");
     RuntimeConfigFile::WriteSetting("video", "rt_ambient_occlusion", "false");
     RuntimeConfigFile::WriteSetting("video", "dynamic_lights", "true");
@@ -1485,7 +1474,6 @@ void VisitPreset(int preset, bool dlss, State& s, Visit visit) {
     visit(s.projectedCaustics, high);
     visit(s.probeMaterials, high);
     visit(s.contactShadow, high);
-    visit(s.rtShadows, high);
     visit(s.rtAmbientOcclusion, high);
     visit(s.volumetricLighting, high);
     visit(s.strongBounce, high);
@@ -1658,8 +1646,6 @@ void BuildEnhancementsPage(ListView& v) {
              "Darkens creases, corners and contact areas by tracing short rays against the scene geometry.", on);
     v.Toggle("Actor contact shadows", &g_graphicsDraft.contactShadow, false,
              "Softens contact with the ground beneath one active actor shadow.", on);
-    v.Toggle("Ray-traced sun shadows", &g_graphicsDraft.rtShadows, false,
-             "Traces shadows from the stage's main light through the 3D scene, including scenery outside the view.", on);
 
     v.Section("Global illumination");
     v.Toggle("Screen-space global illumination", &g_graphicsDraft.globalIllumination, false,

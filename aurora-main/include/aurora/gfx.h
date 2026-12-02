@@ -163,7 +163,6 @@ void aurora_set_stage_atmosphere(bool enabled);
 void aurora_set_pixel_lighting(bool enabled);
 // Scene lighting effects (applied after GI on the main 3D pass): ray-traced sun shadows, ray-traced
 // ambient occlusion, dynamic emissive lights from shots/explosions, froxel volumetric lighting.
-void aurora_set_rt_shadows(bool enabled);
 void aurora_set_rt_ambient_occlusion(bool enabled);
 void aurora_set_dynamic_lights(bool enabled);
 void aurora_set_volumetric_lighting(bool enabled);

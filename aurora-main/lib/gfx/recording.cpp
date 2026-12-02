@@ -725,11 +725,10 @@ void enqueue_op(FramePacket& frame, uint32_t opIndex) {
   });
 }
 
-// Off-screen scenery stays in the BVH for shadows and volumetrics
+// Off-screen scenery stays in the BVH for volumetrics
 // (an occluder above or behind the camera still casts into the view).
 bool retain_scene_geometry() noexcept {
-  return webgpu::scene_fx::shadows_enabled() ||
-         webgpu::scene_fx::volumetrics_enabled();
+  return webgpu::scene_fx::volumetrics_enabled();
 }
 
 // The stage light is the brightest directional GX light (a light position far from the camera) used by

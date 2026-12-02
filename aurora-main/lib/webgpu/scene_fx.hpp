@@ -39,7 +39,6 @@ struct Frame {
 };
 
 // Feature switches (set from the runtime settings).
-bool shadows_enabled() noexcept;
 bool ambient_occlusion_enabled() noexcept;
 bool lights_enabled() noexcept;
 bool volumetrics_enabled() noexcept;

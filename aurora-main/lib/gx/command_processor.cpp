@@ -686,11 +686,6 @@ static void push_gx_draw(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, gfx::Rang
   if (state.projType == GX_PERSPECTIVE && state.blendMode == GX_BM_BLEND && state.blendFacDst == GX_BL_ONE &&
       state.colorUpdate && !gfx::is_offscreen() && webgpu::scene_fx::lights_enabled())
     record_emissive_light(cache.config.shaderConfig, prim, sourceVertices, vtxCount);
-  // Ray-traced shadows replace the game's projected blob shadows (dark alpha decals on the ground).
-  const bool shadowDecal = webgpu::scene_fx::shadows_enabled() && state.projType == GX_PERSPECTIVE &&
-      state.blendMode == GX_BM_BLEND && state.blendFacSrc == GX_BL_SRCALPHA && state.blendFacDst == GX_BL_INVSRCALPHA &&
-      state.depthCompare && !state.depthUpdate && state.colorUpdate && !gfx::is_offscreen() &&
-      is_shadow_decal(cache.config.shaderConfig, sourceVertices, vtxCount);
   NativeSceneDraw* scene = nullptr;
   const bool wantVelocity = velocity_capture_enabled() && state.colorUpdate && !gfx::is_offscreen() &&
                             (!directParticles || state.projType == GX_ORTHOGRAPHIC);
@@ -717,7 +712,7 @@ static void push_gx_draw(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, gfx::Rang
       .immediateData = immediates,
       .vtxCount = vtxCount,
       .indexCount = numIndices,
-      .instanceCount = shadowDecal ? 0u : instanceCount,
+      .instanceCount = instanceCount,
       .dstAlpha = state.dstAlpha,
   });
 }
