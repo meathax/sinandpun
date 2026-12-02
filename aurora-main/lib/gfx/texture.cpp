@@ -390,6 +390,10 @@ wgpu::SamplerDescriptor TextureBind::get_descriptor() const noexcept {
     minLod = 0.f;
     maxLod = 0.f;
   }
+  // The game asks for no anisotropy on most mipmapped world textures (GX_ANISO_1), which leaves them
+  // trilinear only and soft at a distance: apply the user's setting to every smoothly filtered mip chain.
+  if (mipsEnabled && magFilter == wgpu::FilterMode::Linear && minFilter == wgpu::FilterMode::Linear)
+    maxAnisotropy = std::max<u16>({maxAnisotropy, webgpu::g_graphicsConfig.textureAnisotropy, u16(1)});
   if ((ref && ref->hasArbitraryMips) || (!mipsEnabled && !replacementMips)) {
     maxAnisotropy = 1;
   } else if (maxAnisotropy > 1) {

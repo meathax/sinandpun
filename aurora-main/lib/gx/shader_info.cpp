@@ -68,7 +68,7 @@ Vec4<float> texture_size_bias(const gfx::TextureBind& tex) {
   if (tex.ref && tex.ref->isReplacement) {
     lodBias = std::max(lodBias, 0.f);
     // Half width, in pixels, of the grazing-angle filter in hd_sample (gx/shader.cpp).
-    if (tex.ref->mipCount > 1) smooth = 3.f;
+    if (tex.ref->mipCount > 1) smooth = 2.f;
   }
   return {width, height, lodBias + vpBias, smooth};
 }

@@ -2069,7 +2069,8 @@ fn hd_sample(t: texture_2d<f32>, s: sampler, uv: vec2f, bw: vec2f) -> vec4f {
     let lx = length(dx * size);
     let ly = length(dy * size);
     let hi = max(lx, ly);
-    let w = smoothstep(1.5, 3.0, hi / max(min(lx, ly), 1.0e-6)) * smoothstep(0.35, 1.0, hi);
+    // Only truly grazing footprints: starting at 1.5:1 blurred most of the ground a few metres from the camera.
+    let w = smoothstep(4.0, 8.0, hi / max(min(lx, ly), 1.0e-6)) * smoothstep(0.35, 1.0, hi);
     if (w <= 0.0) { return base; }
     // Seven taps one pixel apart with tent weights: no gaps along the axis, so nothing aliases back.
     let o = select(dx, dy, ly > lx) * (bw.y / 3.0);
