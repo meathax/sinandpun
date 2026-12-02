@@ -436,7 +436,7 @@ struct State {
   wgpu::Sampler linear;
   Target traced, filtered, injected, volume, dummyVolume;
   TextureWithSampler output;
-  wgpu::Buffer nodes, triangles; // only when RTGI did not upload this frame
+  wgpu::Buffer nodes, triangles;
   Uniforms last{};
   bool haveLast = false;
   struct Dump { wgpu::Buffer buffer; uint32_t pitch, w, h; std::string path; };
@@ -573,7 +573,7 @@ bool any_enabled() noexcept { return needs_geometry() || lights_enabled(); }
 const TextureWithSampler& apply(const wgpu::CommandEncoder& encoder, const TextureWithSampler& lit,
                                 const wgpu::TextureView& depth, std::array<float, 4> projection,
                                 std::array<float, 2> screenCenter, std::span<const rtgi::Triangle> triangles,
-                                std::span<const rtgi::Node> nodes, bool bvhUploaded, const Frame& frame, bool replay) {
+                                std::span<const rtgi::Node> nodes, const Frame& frame, bool replay) {
   if (!any_enabled() || !depth || !lit.view || !build()) return lit;
   if (!replay && !g.pendingDumps.empty()) {
     // Copies recorded last frame have been submitted by now.
@@ -594,7 +594,7 @@ const TextureWithSampler& apply(const wgpu::CommandEncoder& encoder, const Textu
   if (replay && !g.haveLast) return lit;
   const uint32_t w = lit.size.width, h = lit.size.height;
   const uint32_t hw = (w + 1) / 2, hh = (h + 1) / 2;
-  const bool haveBvh = bvhUploaded || !nodes.empty();
+  const bool haveBvh = !nodes.empty();
   const bool shadows = shadows_enabled() && haveBvh;
   const bool ao = ambient_occlusion_enabled() && haveBvh;
   const bool volumetric = volumetrics_enabled();
@@ -658,9 +658,9 @@ const TextureWithSampler& apply(const wgpu::CommandEncoder& encoder, const Textu
   g_queue.WriteBuffer(replay ? g.replayUniform : g.uniform, 0, &un, sizeof(un));
   const auto& uniform = replay ? g.replayUniform : g.uniform;
 
-  wgpu::Buffer nodeBuffer = bvhUploaded ? gi_node_buffer() : g.nodes;
-  wgpu::Buffer triangleBuffer = bvhUploaded ? gi_triangle_buffer() : g.triangles;
-  if (!replay && !bvhUploaded && !nodes.empty()) {
+  wgpu::Buffer nodeBuffer = g.nodes;
+  wgpu::Buffer triangleBuffer = g.triangles;
+  if (!replay && !nodes.empty()) {
     g_queue.WriteBuffer(g.nodes, 0, nodes.data(), std::min(nodes.size_bytes(), sizeof(rtgi::Node) * rtgi::TriangleLimit));
     g_queue.WriteBuffer(g.triangles, 0, triangles.data(),
                         std::min(triangles.size_bytes(), sizeof(rtgi::Triangle) * rtgi::TriangleLimit));

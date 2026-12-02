@@ -81,8 +81,6 @@ struct RuntimeUserConfig {
     std::optional<bool> postFxVignette;
     std::optional<bool> ambientOcclusion;
     std::optional<bool> globalIllumination;
-    std::optional<bool> rayTracedGi;
-    std::optional<bool> retainCulledGi;
     std::optional<bool> strongBounce;
     std::optional<bool> projectedCaustics;
     std::optional<bool> surfaceHighlights;
@@ -929,8 +927,6 @@ inline RuntimeUserConfig ParseConfigDocument(const toml::value& document) {
     config.sharpeningEnabled = FindConfigValue<bool>(document, "video", "sharpening_enabled");
     config.ambientOcclusion = FindConfigValue<bool>(document, "video", "ambient_occlusion");
     config.globalIllumination = FindConfigValue<bool>(document, "video", "global_illumination");
-    config.rayTracedGi = FindConfigValue<bool>(document, "video", "ray_traced_gi");
-    config.retainCulledGi = FindConfigValue<bool>(document, "video", "retain_culled_gi");
     config.strongBounce = FindConfigValue<bool>(document, "video", "strong_bounce");
     config.projectedCaustics = FindConfigValue<bool>(document, "video", "projected_caustics");
     config.surfaceHighlights = FindConfigValue<bool>(document, "video", "surface_highlights");
@@ -1743,8 +1739,6 @@ inline bool EnhancementsEnabled() { return Get().enhancementsEnabled.value_or(tr
 inline bool SharpeningEnabled() { return Get().sharpeningEnabled.value_or(true); }
 inline bool AmbientOcclusion() { return Get().ambientOcclusion.value_or(false); }
 inline bool GlobalIllumination() { return Get().globalIllumination.value_or(false); }
-inline bool RayTracedGi() { return Get().rayTracedGi.value_or(false); }
-inline bool RetainCulledGi() { return Get().retainCulledGi.value_or(false); }
 inline bool StrongBounce() { return Get().strongBounce.value_or(false); }
 inline bool ProjectedCaustics() { return Get().projectedCaustics.value_or(false); }
 inline bool SurfaceHighlights() { return Get().surfaceHighlights.value_or(true); }

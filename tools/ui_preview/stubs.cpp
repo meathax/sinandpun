@@ -130,8 +130,6 @@ void aurora_get_frame_rate(AuroraFrameRateMode* mode, uint32_t* fixedFps, uint32
 }
 void aurora_set_ambient_occlusion(bool) {}
 void aurora_set_global_illumination(bool) {}
-void aurora_set_ray_traced_gi(bool) {}
-void aurora_set_retain_culled_gi(bool) {}
 void aurora_set_strong_bounce(bool) {}
 void aurora_set_projected_caustics(bool) {}
 void aurora_set_surface_highlights(bool) {}

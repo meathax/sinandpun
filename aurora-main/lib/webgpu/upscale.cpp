@@ -482,7 +482,7 @@ struct Capture {
   uint32_t width = 0, height = 0, rowBytes = 0;
   wgpu::TextureFormat format = wgpu::TextureFormat::Undefined;
 };
-Capture g_capture, g_giOriginal, g_giLit, g_giDepth, g_giRay;
+Capture g_capture, g_giOriginal, g_giLit, g_giDepth;
 } // namespace
 
 void set_settings(const Settings& s) noexcept {
@@ -649,40 +649,9 @@ void capture_encode(const wgpu::CommandEncoder& encoder, const TextureWithSample
   encode_capture(g_capture, encoder, image);
 }
 
-bool culled_comparison_pending() {
-  static const bool compare = std::getenv("SIN_RTGI_CULL_COMPARE") != nullptr;
-  if (!compare) return false;
-  std::lock_guard lock{g_capture.mutex};
-  return g_giOriginal.pending && !g_giOriginal.encoded;
-}
-
-void capture_culled_before(const wgpu::CommandEncoder& encoder, const TextureWithSampler& lit) {
-  std::lock_guard lock{g_capture.mutex};
-  if (!g_giOriginal.pending || g_giOriginal.encoded) return;
-  g_giOriginal.path = g_capture.path + "-culled-before.png";
-  encode_capture(g_giOriginal, encoder, lit);
-}
-
-bool gi_comparison_pending() {
-  static const bool compare = std::getenv("SIN_GI_COMPARE") && !std::getenv("SIN_RTGI_CULL_COMPARE");
-  if (!compare) return false;
-  std::lock_guard lock{g_capture.mutex};
-  return g_giOriginal.pending && !g_giOriginal.encoded;
-}
-
-void capture_rtgi(const wgpu::CommandEncoder& encoder, const TextureWithSampler& lit) {
-  static const bool compare = std::getenv("SIN_GI_COMPARE") != nullptr;
-  if (!compare) return;
-  std::lock_guard lock{g_capture.mutex};
-  if (!g_giOriginal.encoded || g_giRay.encoded) return;
-  g_giRay.path = g_capture.path + (std::getenv("SIN_RTGI_CULL_COMPARE") ? "-culled-after.png" : "-rt.png");
-  g_giRay.pending = true;
-  encode_capture(g_giRay, encoder, lit);
-}
-
 void capture_gi_pair(const wgpu::CommandEncoder& encoder, const TextureWithSampler& original,
                      const TextureWithSampler& lit, const TextureWithSampler& depth, std::array<float,4> projection) {
-  static const bool compare = std::getenv("SIN_GI_COMPARE") && !std::getenv("SIN_RTGI_CULL_COMPARE");
+  static const bool compare = std::getenv("SIN_GI_COMPARE") != nullptr;
   if (!compare) return;
   std::lock_guard lock{g_capture.mutex};
   if (!g_giOriginal.pending || g_giOriginal.encoded) return;
@@ -752,7 +721,6 @@ void capture_after_submit() {
   finish_capture(g_giOriginal);
   finish_capture(g_giLit);
   finish_capture(g_giDepth);
-  finish_capture(g_giRay);
 }
 
 void shutdown() noexcept {

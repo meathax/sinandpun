@@ -95,7 +95,6 @@ struct RenderPass {
   unsigned giGeometry = 0;
   bool applyAmbientOcclusion = false;
   bool applyGlobalIllumination = false;
-  bool applyRayTracedGi = false;
   bool applySceneFx = false;
   webgpu::scene_fx::Frame sceneFx;
   std::vector<webgpu::rtgi::Triangle> giTriangles;
@@ -103,9 +102,6 @@ struct RenderPass {
   // Set while the BVH is built in the background (rtgi::submit_bvh_job): it owns the final triangles and
   // the nodes until the render worker joins it at the pass's first (native) encode.
   std::shared_ptr<webgpu::rtgi::BvhJob> giBvhJob;
-  std::vector<webgpu::rtgi::Triangle> giUnretained;
-  std::vector<webgpu::rtgi::Node> giUnretainedNodes;
-  size_t giRetainedCount = 0;
   std::array<float, 4> giProjection{};
   std::array<float, 2> giScreenCenter{};
   webgpu::TextureWithSampler giDepth;

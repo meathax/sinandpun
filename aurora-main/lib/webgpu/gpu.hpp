@@ -1,5 +1,4 @@
 #pragma once
-#include "rtgi.hpp"
 #include <span>
 
 #include <aurora/aurora.h>
@@ -76,9 +75,6 @@ const char* present_mode_name() noexcept;
 bool refresh_surface(bool recreate = true);
 void resize_swapchain(uint32_t width, uint32_t height, uint32_t nativeWidth, uint32_t nativeHeight, bool force = false);
 TextureWithSampler create_render_texture(uint32_t width, uint32_t height, bool multisampled);
-// The RTGI BVH storage buffers (valid after a RayGather upload this frame).
-wgpu::Buffer gi_node_buffer() noexcept;
-wgpu::Buffer gi_triangle_buffer() noexcept;
 bool enable_normal_buffer();
 const TextureWithSampler& present_source() noexcept;
 wgpu::BindGroup create_copy_bind_group(const TextureWithSampler& source);
@@ -91,16 +87,13 @@ Viewport calculate_present_viewport_for_aspect(uint32_t surface_width, uint32_t 
 Viewport calculate_integer_present_viewport(uint32_t surfaceWidth, uint32_t surfaceHeight,
                                             uint32_t sourceWidth, uint32_t sourceHeight,
                                             const Viewport& fitted) noexcept;
-enum class BouncePass : unsigned { None, Gather, Composite, Radiance, RayGather, RayComposite, RayFilter };
+enum class BouncePass : unsigned { None, Gather, Composite, Radiance };
 const TextureWithSampler& resample_present_source(const wgpu::CommandEncoder& encoder, const Viewport& viewport,
                                                   const TextureWithSampler& source, AuroraSampler sampler, bool bloom = false, const wgpu::TextureView& depth = {},
                                                   BouncePass bounce = BouncePass::None, std::array<float, 4> projection = {},
-                                                  std::span<const rtgi::Triangle> triangles = {},
-                                                  std::span<const rtgi::Node> nodes = {},
-                                                  std::array<float, 2> screenCenter = {}, bool independentGeometry = false,
                                                   bool replay = false);
 // True once a native frame has produced filtered irradiance that a replay can composite.
-bool gi_irradiance_ready(bool rayTraced) noexcept;
+bool gi_irradiance_ready() noexcept;
 void draw_clear(const wgpu::RenderPassEncoder& pass, bool clearColor, bool clearAlpha, bool clearDepth,
                 const Vec4<float>& clearColorValue, float clearDepthValue);
 

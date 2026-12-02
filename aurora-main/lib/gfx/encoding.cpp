@@ -289,35 +289,14 @@ void render(wgpu::CommandEncoder& cmd, FramePacket& frame, RenderPass& passInfo,
       pending.giNodes.swap(pending.giBvhJob->nodes);
       pending.giBvhJob.reset();
     }
-    // The BVH is also built for Scene FX (shadows, AO, volumetrics); RTGI runs only when enabled.
-    const bool rayTraced = !passInfo.giNodes.empty() && passInfo.applyRayTracedGi;
     // Replays (interpolation slots and uncapped idle re-renders) are encoded and
     // submitted while the next native frame may already have queued its GI
     // writes. They composite the irradiance the native frame produced and never
     // rewrite the shared BVH, triangle or gather inputs.
     const bool replay = renderOnly;
-    const bool irradianceReady = webgpu::gi_irradiance_ready(rayTraced);
-    if (rayTraced && !replay) {
-      const webgpu::Viewport quarter{0,0,float((size.width+3)/4),float((size.height+3)/4),0,1};
-      if (!passInfo.giUnretainedNodes.empty() && webgpu::upscale::culled_comparison_pending()) {
-        webgpu::resample_present_source(cmd, quarter, scene, SAMPLER_BILINEAR, false, depth,
-                                       webgpu::BouncePass::RayGather, passInfo.giProjection,
-                                       passInfo.giUnretained, passInfo.giUnretainedNodes, passInfo.giScreenCenter, true);
-        webgpu::resample_present_source(cmd, quarter, scene, SAMPLER_BILINEAR, false, depth,
-                                       webgpu::BouncePass::RayFilter, passInfo.giProjection);
-        const auto& before = webgpu::resample_present_source(cmd, full, scene, SAMPLER_BILINEAR, false, depth,
-                                               webgpu::BouncePass::RayComposite, passInfo.giProjection);
-        webgpu::upscale::capture_culled_before(cmd, before);
-      }
-      webgpu::resample_present_source(cmd, quarter, scene, SAMPLER_BILINEAR, false, depth,
-                                       webgpu::BouncePass::RayGather, passInfo.giProjection,
-                                       passInfo.giTriangles, passInfo.giNodes, passInfo.giScreenCenter);
-      webgpu::resample_present_source(cmd, quarter, scene, SAMPLER_BILINEAR, false, depth,
-                                       webgpu::BouncePass::RayFilter, passInfo.giProjection);
-    }
+    const bool irradianceReady = webgpu::gi_irradiance_ready();
     auto lit = scene;
-    const bool screenSpace = !rayTraced || (!replay && webgpu::upscale::gi_comparison_pending());
-    if (passInfo.applyGlobalIllumination && screenSpace && (!replay || irradianceReady)) {
+    if (passInfo.applyGlobalIllumination && (!replay || irradianceReady)) {
       const webgpu::Viewport half{0,0,float((size.width+1)/2),float((size.height+1)/2),0,1};
       const webgpu::Viewport coarse{0,0,float((size.width+31)/32),float((size.height+31)/32),0,1};
       if (!replay) {
@@ -327,23 +306,16 @@ void render(wgpu::CommandEncoder& cmd, FramePacket& frame, RenderPass& passInfo,
                                          webgpu::BouncePass::Gather, passInfo.giProjection);
       }
       lit = webgpu::resample_present_source(cmd, full, scene, SAMPLER_BILINEAR, false, depth,
-                                               webgpu::BouncePass::Composite, passInfo.giProjection,
-                                               {}, {}, {}, false, replay);
+                                               webgpu::BouncePass::Composite, passInfo.giProjection, replay);
       if (!replay) webgpu::upscale::capture_gi_pair(cmd, scene, lit, passInfo.giDepth, passInfo.giProjection);
-    }
-    if (rayTraced && (!replay || irradianceReady)) {
-      lit = webgpu::resample_present_source(cmd, full, scene, SAMPLER_BILINEAR, false, depth,
-                                               webgpu::BouncePass::RayComposite, passInfo.giProjection,
-                                               {}, {}, {}, false, replay);
-      if (!replay) webgpu::upscale::capture_rtgi(cmd, lit);
     }
     if (passInfo.applyAmbientOcclusion) {
       lit = webgpu::resample_present_source(cmd, full, lit, SAMPLER_BILINEAR, false, depth,
-                                            webgpu::BouncePass::None, {}, {}, {}, {}, false, replay);
+                                            webgpu::BouncePass::None, {}, replay);
     }
     if (passInfo.applySceneFx) {
       lit = webgpu::scene_fx::apply(cmd, lit, depth, passInfo.giProjection, passInfo.giScreenCenter,
-                                    passInfo.giTriangles, passInfo.giNodes, rayTraced && !replay, passInfo.sceneFx,
+                                    passInfo.giTriangles, passInfo.giNodes, passInfo.sceneFx,
                                     replay);
     }
     if (passInfo.msaaSamples == 1 && lit.texture.Get() != scene.texture.Get()) {

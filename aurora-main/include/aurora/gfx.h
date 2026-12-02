@@ -146,8 +146,6 @@ typedef enum AuroraAtmosphere {
 void aurora_set_atmosphere_type(AuroraAtmosphere type);
 void aurora_set_ambient_occlusion(bool enabled);
 void aurora_set_global_illumination(bool enabled);
-void aurora_set_ray_traced_gi(bool enabled);
-void aurora_set_retain_culled_gi(bool enabled);
 void aurora_set_strong_bounce(bool enabled);
 void aurora_set_projected_caustics(bool enabled);
 void aurora_set_surface_highlights(bool enabled);
@@ -177,8 +175,6 @@ bool aurora_sharp_hud_enabled(void);
 bool aurora_enhanced_bloom_enabled(void);
 bool aurora_ambient_occlusion_enabled(void);
 bool aurora_global_illumination_enabled(void);
-bool aurora_ray_traced_gi_enabled(void);
-bool aurora_retain_culled_gi_enabled(void);
 typedef bool (*AuroraRtCameraProvider)(float* worldToView, uint32_t* scene);
 void aurora_set_rt_camera_provider(AuroraRtCameraProvider provider);
 bool aurora_strong_bounce_enabled(void);

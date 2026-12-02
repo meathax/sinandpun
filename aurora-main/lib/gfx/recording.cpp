@@ -7,18 +7,12 @@ extern "C" void aurora_set_rt_camera_provider(AuroraRtCameraProvider provider) {
 
 static std::atomic<bool> s_ambientOcclusion{false};
 static std::atomic<bool> s_globalIllumination{false};
-static std::atomic<bool> s_rayTracedGi{false};
-static std::atomic<bool> s_retainCulledGi{false};
 static std::atomic<bool> s_strongBounce{true};
 extern "C" bool aurora_ambient_occlusion_enabled() { return s_ambientOcclusion.load(std::memory_order_relaxed); }
 extern "C" bool aurora_global_illumination_enabled() { return s_globalIllumination.load(std::memory_order_relaxed); }
-extern "C" bool aurora_ray_traced_gi_enabled() { return s_rayTracedGi.load(std::memory_order_relaxed); }
-extern "C" bool aurora_retain_culled_gi_enabled() { return s_retainCulledGi.load(std::memory_order_relaxed); }
 extern "C" bool aurora_strong_bounce_enabled() { return s_strongBounce.load(std::memory_order_relaxed); }
 extern "C" void aurora_set_ambient_occlusion(bool enabled) { s_ambientOcclusion.store(enabled); }
 extern "C" void aurora_set_global_illumination(bool enabled) { s_globalIllumination.store(enabled); }
-extern "C" void aurora_set_ray_traced_gi(bool enabled) { s_rayTracedGi.store(enabled); }
-extern "C" void aurora_set_retain_culled_gi(bool enabled) { s_retainCulledGi.store(enabled); }
 extern "C" void aurora_set_strong_bounce(bool enabled) { s_strongBounce.store(enabled); }
 
 #include "encoding.hpp"
@@ -675,7 +669,7 @@ void submit_bvh_job(std::shared_ptr<BvhJob> job) {
       std::thread([this] {
         // The render worker joins this build before encoding the lit pass, so it must not wait behind
         // normal-priority work.
-        thread::set_current({.name = "Aurora RTGI BVH", .priority = thread::Priority::High});
+        thread::set_current({.name = "Aurora Scene BVH", .priority = thread::Priority::High});
         for (;;) {
           std::shared_ptr<BvhJob> next;
           {
@@ -731,10 +725,10 @@ void enqueue_op(FramePacket& frame, uint32_t opIndex) {
   });
 }
 
-// Off-screen scenery stays in the BVH for RTGI with retention, and always for shadows and volumetrics
+// Off-screen scenery stays in the BVH for shadows and volumetrics
 // (an occluder above or behind the camera still casts into the view).
 bool retain_scene_geometry() noexcept {
-  return (aurora_ray_traced_gi_enabled() && aurora_retain_culled_gi_enabled()) || webgpu::scene_fx::shadows_enabled() ||
+  return webgpu::scene_fx::shadows_enabled() ||
          webgpu::scene_fx::volumetrics_enabled();
 }
 
@@ -855,8 +849,7 @@ void enqueue_pass(FramePacket& frame, uint32_t passIndex) {
     if (!g_recorder.giScheduled && (matches || substantial)) {
       const auto& size = pass.colorAttachments[SceneColorAttachmentIndex].size;
       pass.applyAmbientOcclusion = aurora_ambient_occlusion_enabled();
-      pass.applyGlobalIllumination = aurora_global_illumination_enabled() || aurora_ray_traced_gi_enabled();
-      pass.applyRayTracedGi = aurora_ray_traced_gi_enabled();
+      pass.applyGlobalIllumination = aurora_global_illumination_enabled();
       pass.applySceneFx = webgpu::scene_fx::any_enabled();
       if (static const bool fxDebug = std::getenv("SIN_FX_DEBUG") != nullptr; fxDebug)
         std::fprintf(stderr, "[fx-pass] idx=%u geo=%u tris=%zu matches=%d\n", passIndex, pass.giGeometry,
@@ -864,14 +857,7 @@ void enqueue_pass(FramePacket& frame, uint32_t passIndex) {
       if (pass.applySceneFx) fill_scene_fx(pass.sceneFx);
       pass.giDepth = acquire_pass_snapshot(size.width, size.height, false, true, false).depth;
       if (!pass.giTriangles.empty() && g_recorder.giCameraSampled) {
-        const auto liveCount = pass.giTriangles.size();
-        pass.giRetainedCount = g_recorder.giHistory.extend(pass.giTriangles, g_recorder.giCamera,
-                                                           pass.giProjection, pass.giScreenCenter);
-        if (pass.giRetainedCount && webgpu::upscale::culled_comparison_pending()) {
-          pass.giUnretained.assign(pass.giTriangles.begin(), pass.giTriangles.begin()+liveCount);
-          webgpu::rtgi::build_bvh(pass.giUnretained, pass.giUnretainedNodes);
-          Log.info("RTGI comparison uses {} live and {} retained triangles", liveCount, pass.giRetainedCount);
-        }
+        g_recorder.giHistory.extend(pass.giTriangles, g_recorder.giCamera, pass.giProjection, pass.giScreenCenter);
       }
       pass.giNodes.swap(frame.giNodeScratch);
       static const bool deferBvh = [] {
@@ -1477,7 +1463,7 @@ bool resolve_pass(const ResolveDesc& desc, ResolvedTargets& out) {
 }
 
 std::vector<webgpu::rtgi::Triangle>* ray_trace_geometry() noexcept {
-  if (!(aurora_ray_traced_gi_enabled() || webgpu::scene_fx::needs_geometry()) || !g_recorder.active() || g_recorder.inOffscreen ||
+  if (!webgpu::scene_fx::needs_geometry() || !g_recorder.active() || g_recorder.inOffscreen ||
       g_recorder.giScheduled || g_recorder.currentRenderPass == UINT32_MAX) return nullptr;
   if (retain_scene_geometry() && !g_recorder.giCameraSampled) {
     g_recorder.giCameraSampled = true;
@@ -1529,7 +1515,7 @@ bool note_projection_draw(bool orthographic) noexcept {
   }
   if (opaqueWorld && webgpu::scene_fx::any_enabled() && !g_recorder.giScheduled) observe_scene_light();
   if (opaqueWorld && (aurora_ambient_occlusion_enabled() || aurora_global_illumination_enabled() ||
-                      aurora_ray_traced_gi_enabled() || webgpu::scene_fx::any_enabled())) {
+                      webgpu::scene_fx::any_enabled())) {
     auto& candidate = current_render_passes()[g_recorder.currentRenderPass];
     const auto& proj = gx::g_gxState.proj;
     const auto& vp = gx::g_gxState.renderViewport;
@@ -1545,7 +1531,7 @@ bool note_projection_draw(bool orthographic) noexcept {
         (2.f * vp.top + vp.height * (1.f + proj.m1[2])) / std::max(1u, size.height) - 1.f,
     };
     // Only full-frame perspective draws define the pass projection. A later
-    // sub-viewport or degenerate draw must not replace it: GI, AO and RTGI
+    // sub-viewport or degenerate draw must not replace it: GI, AO and Scene FX
     // reconstruct every pixel with this frustum and divide by its scale terms.
     if (std::abs(projection[0]) > 0.0001f && std::abs(projection[1]) > 0.0001f &&
         projection[3] < 0.f && vp.width > 0.5f * size.width && vp.height > 0.5f * size.height) {

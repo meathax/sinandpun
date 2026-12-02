@@ -307,8 +307,6 @@ bool g_enhancementsEnabled = RuntimeConfigFile::EnhancementsEnabled();
 bool g_sharpeningEnabled = RuntimeConfigFile::SharpeningEnabled();
 bool g_ambientOcclusion = RuntimeConfigFile::AmbientOcclusion();
 bool g_globalIllumination = RuntimeConfigFile::GlobalIllumination();
-bool g_rayTracedGi = RuntimeConfigFile::RayTracedGi();
-bool g_retainCulledGi = RuntimeConfigFile::RetainCulledGi();
 bool g_strongBounce = RuntimeConfigFile::StrongBounce();
 bool g_projectedCaustics = RuntimeConfigFile::ProjectedCaustics();
 bool g_surfaceHighlights = RuntimeConfigFile::SurfaceHighlights();
@@ -380,8 +378,6 @@ void ApplyUpscaler() {
     GX_SYNC_INLINE();
     aurora_set_ambient_occlusion(g_enhancementsEnabled && g_ambientOcclusion);
     aurora_set_global_illumination(g_enhancementsEnabled && g_globalIllumination);
-    aurora_set_ray_traced_gi(g_enhancementsEnabled && g_rayTracedGi);
-    aurora_set_retain_culled_gi(g_enhancementsEnabled && g_rayTracedGi && g_retainCulledGi);
     aurora_set_strong_bounce(g_enhancementsEnabled && g_strongBounce);
     aurora_set_projected_caustics(g_enhancementsEnabled && g_projectedCaustics);
     aurora_set_surface_highlights(g_enhancementsEnabled && g_surfaceHighlights);
@@ -501,8 +497,6 @@ struct GraphicsState {
     bool sharpeningEnabled = g_sharpeningEnabled;
     bool ambientOcclusion = g_ambientOcclusion;
     bool globalIllumination = g_globalIllumination;
-    bool rayTracedGi = g_rayTracedGi;
-    bool retainCulledGi = g_retainCulledGi;
     bool strongBounce = g_strongBounce;
     bool projectedCaustics = g_projectedCaustics;
     bool surfaceHighlights = g_surfaceHighlights;
@@ -557,8 +551,6 @@ GraphicsState CurrentGraphicsState() {
         .sharpeningEnabled = g_sharpeningEnabled,
         .ambientOcclusion = g_ambientOcclusion,
         .globalIllumination = g_globalIllumination,
-        .rayTracedGi = g_rayTracedGi,
-        .retainCulledGi = g_retainCulledGi,
         .strongBounce = g_strongBounce,
         .projectedCaustics = g_projectedCaustics,
         .surfaceHighlights = g_surfaceHighlights,
@@ -660,8 +652,6 @@ void ApplyGraphicsLive(GraphicsState next) {
     g_sharpeningEnabled = next.sharpeningEnabled;
     g_ambientOcclusion = next.ambientOcclusion;
     g_globalIllumination = next.globalIllumination;
-    g_rayTracedGi = next.rayTracedGi;
-    g_retainCulledGi = next.retainCulledGi;
     g_strongBounce = next.strongBounce;
     g_projectedCaustics = next.projectedCaustics;
     g_surfaceHighlights = next.surfaceHighlights;
@@ -739,13 +729,9 @@ void PersistGraphics(const GraphicsState& state) {
     RuntimeConfigFile::WriteSetting("video", "sharpening_enabled", state.sharpeningEnabled ? "true" : "false");
     userConfig.ambientOcclusion = state.ambientOcclusion;
     userConfig.globalIllumination = state.globalIllumination;
-    userConfig.rayTracedGi = state.rayTracedGi;
-    userConfig.retainCulledGi = state.retainCulledGi;
     userConfig.strongBounce = state.strongBounce;
     RuntimeConfigFile::WriteSetting("video", "ambient_occlusion", state.ambientOcclusion ? "true" : "false");
     RuntimeConfigFile::WriteSetting("video", "global_illumination", state.globalIllumination ? "true" : "false");
-    RuntimeConfigFile::WriteSetting("video", "ray_traced_gi", state.rayTracedGi ? "true" : "false");
-    RuntimeConfigFile::WriteSetting("video", "retain_culled_gi", state.retainCulledGi ? "true" : "false");
     RuntimeConfigFile::WriteSetting("video", "strong_bounce", state.strongBounce ? "true" : "false");
     userConfig.projectedCaustics = state.projectedCaustics;
     userConfig.surfaceHighlights = state.surfaceHighlights;
@@ -827,8 +813,6 @@ bool GraphicsDraftDirty() {
              g_graphicsDraft.sharpeningEnabled == g_sharpeningEnabled &&
              g_graphicsDraft.ambientOcclusion == g_ambientOcclusion &&
              g_graphicsDraft.globalIllumination == g_globalIllumination &&
-             g_graphicsDraft.rayTracedGi == g_rayTracedGi &&
-             g_graphicsDraft.retainCulledGi == g_retainCulledGi &&
              g_graphicsDraft.strongBounce == g_strongBounce &&
              g_graphicsDraft.projectedCaustics == g_projectedCaustics &&
              g_graphicsDraft.surfaceHighlights == g_surfaceHighlights &&
@@ -1162,8 +1146,6 @@ void ResetEnhancementsPage() {
     g_sharpeningEnabled = true;
     g_ambientOcclusion = false;
     g_globalIllumination = false;
-    g_rayTracedGi = false;
-    g_retainCulledGi = false;
     // Defaults equal the Medium enhancement preset (same values as the runtime_config.h fallbacks).
     g_strongBounce = false;
     g_projectedCaustics = false;
@@ -1190,13 +1172,9 @@ void ResetEnhancementsPage() {
     RuntimeConfigFile::WriteSetting("video", "sharpening_enabled", "true");
     userConfig.ambientOcclusion = false;
     userConfig.globalIllumination = false;
-    userConfig.rayTracedGi = false;
-    userConfig.retainCulledGi = false;
     userConfig.strongBounce = false;
     RuntimeConfigFile::WriteSetting("video", "ambient_occlusion", "false");
     RuntimeConfigFile::WriteSetting("video", "global_illumination", "false");
-    RuntimeConfigFile::WriteSetting("video", "ray_traced_gi", "false");
-    RuntimeConfigFile::WriteSetting("video", "retain_culled_gi", "false");
     RuntimeConfigFile::WriteSetting("video", "strong_bounce", "false");
     userConfig.projectedCaustics = false;
     userConfig.surfaceHighlights = true;
@@ -1511,8 +1489,6 @@ void VisitPreset(int preset, bool dlss, State& s, Visit visit) {
     visit(s.rtAmbientOcclusion, high);
     visit(s.volumetricLighting, high);
     visit(s.strongBounce, high);
-    visit(s.rayTracedGi, ultra);
-    visit(s.retainCulledGi, ultra);
     // Screen style is tiered by cost: Low/Medium stay clean, High adds the cheap CRT pass, Ultra the full
     // CRT + cinematic stack. Curvature/vignette stay off. Low/Medium keep the default 65% strength so an
     // untouched config is still recognised as a preset.
@@ -1688,14 +1664,9 @@ void BuildEnhancementsPage(ListView& v) {
     v.Section("Global illumination");
     v.Toggle("Screen-space global illumination", &g_graphicsDraft.globalIllumination, false,
              "Bounces coloured light between visible surfaces.", on);
-    v.Toggle("Ray-traced global illumination", &g_graphicsDraft.rayTracedGi, false,
-             "Traces bounce light through the 3D scene. Takes priority over screen-space GI.", on);
-    v.Toggle("Retain culled scenery for RTGI", &g_graphicsDraft.retainCulledGi, false,
-             "Keeps recently seen scenery in the ray tracer after it moves outside the view.",
-             g_graphicsDraft.enhancementsEnabled && g_graphicsDraft.rayTracedGi ? 0u : game_ui::kRowDisabled);
     v.Toggle("Dramatic bounce lighting", &g_graphicsDraft.strongBounce, false,
              "Boosts reflected light and colour bleed. Off uses a restrained bounce.",
-             g_graphicsDraft.enhancementsEnabled && (g_graphicsDraft.globalIllumination || g_graphicsDraft.rayTracedGi)
+             g_graphicsDraft.enhancementsEnabled && g_graphicsDraft.globalIllumination
                  ? 0u : game_ui::kRowDisabled);
 
     v.Section("Screen style");

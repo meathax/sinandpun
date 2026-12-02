@@ -16,8 +16,8 @@ from pathlib import Path
 CFG = Path(__file__).resolve().parent.parent / "build/native/UserData/Config.toml"
 BAK = CFG.with_name("Config.toml.pre-capture.bak")
 
-ENH = ["enhancements_enabled", "sharpening_enabled", "ambient_occlusion", "global_illumination", "ray_traced_gi",
-       "retain_culled_gi", "strong_bounce", "projected_caustics", "surface_highlights", "probe_materials",
+ENH = ["enhancements_enabled", "sharpening_enabled", "ambient_occlusion", "global_illumination",
+       "strong_bounce", "projected_caustics", "surface_highlights", "probe_materials",
        "combat_light", "contact_shadow", "stage_atmosphere", "per_pixel_lighting", "scene_glow", "enhanced_bloom"]
 
 MAX = {
