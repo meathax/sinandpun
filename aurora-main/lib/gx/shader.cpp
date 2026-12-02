@@ -1953,6 +1953,14 @@ std::string build_shader_source(const ShaderConfig& config, DstAlphaMode dstAlph
       const float strength = config.attrs[GX_VA_PNMTXIDX].attrType != GX_NONE ? 0.35f : 1.0f;
       texBindings += "\n@group(2) @binding(16)\nvar material_map: texture_2d<f32>;";
       uniformPre += R"(
+fn material_fade(uv: vec2f) -> f32 {
+    // Relief detail smaller than a pixel cannot be shaded: on grazing surfaces it collapses into one-pixel
+    // rows of alternating light and dark. Fade the perturbation out as the map's texels approach the
+    // pixel footprint along its longest axis.
+    let texels = uv * vec2f(textureDimensions(material_map, 0));
+    let fp = max(length(dpdx(texels)), length(dpdy(texels)));
+    return 1.0 - smoothstep(0.35, 1.0, fp);
+}
 fn material_normal(n: vec3f, p: vec3f, uv: vec2f, m: vec4f, strength: f32) -> vec3f {
     let dp1 = dpdx(p);
     let dp2 = dpdy(p);
@@ -1964,7 +1972,7 @@ fn material_normal(n: vec3f, p: vec3f, uv: vec2f, m: vec4f, strength: f32) -> ve
     let b = dp2perp*du1.y + dp1perp*du2.y;
     let scale = inverseSqrt(max(max(dot(t,t), dot(b,b)), 1e-30));
     // 128 is the flat normal, so the 1x1 fallback map (and a disabled option) leaves the normal untouched.
-    let xy = (m.rg*255.0-128.0)/127.0*strength;
+    let xy = (m.rg*255.0-128.0)/127.0*strength*material_fade(uv);
     let nt = vec3f(xy, sqrt(max(1.0-dot(xy,xy), 0.0)));
     let r = t*scale*nt.x + b*scale*nt.y + n*nt.z;
     return r*inverseSqrt(max(dot(r,r),1e-20));
@@ -2004,6 +2012,14 @@ fn material_normal(n: vec3f, p: vec3f, uv: vec2f, m: vec4f, strength: f32) -> ve
       vtxOutAttrs += fmt::format("\n    @location({}) relief_pos: vec3f,", vtxOutIdx++);
       vtxXfrAttrs += "\n    out.relief_pos = mv_pos.xyz;";
       uniformPre += R"(
+fn material_fade(uv: vec2f) -> f32 {
+    // Relief detail smaller than a pixel cannot be shaded: on grazing surfaces it collapses into one-pixel
+    // rows of alternating light and dark. Fade the perturbation out as the map's texels approach the
+    // pixel footprint along its longest axis.
+    let texels = uv * vec2f(textureDimensions(material_map, 0));
+    let fp = max(length(dpdx(texels)), length(dpdy(texels)));
+    return 1.0 - smoothstep(0.35, 1.0, fp);
+}
 fn relief_shade(p: vec3f, uv: vec2f, m: vec4f) -> f32 {
     let dp1 = dpdx(p);
     let dp2 = dpdy(p);
@@ -2019,13 +2035,14 @@ fn relief_shade(p: vec3f, uv: vec2f, m: vec4f) -> f32 {
     let scale = inverseSqrt(max(max(dot(t,t), dot(b,b)), 1e-30));
     // 128 is the flat normal: with no material map (or the option off) relief is exactly 1.0, so unlit
     // scenery keeps its original pixel values.
-    let xy = (m.rg*255.0-128.0)/127.0;
+    let fade = material_fade(uv);
+    let xy = (m.rg*255.0-128.0)/127.0*fade;
     let nt = vec3f(xy, sqrt(max(1.0-dot(xy,xy), 0.0)));
     let r = t*scale*nt.x + b*scale*nt.y + n*nt.z;
     let nm = r*inverseSqrt(max(dot(r,r),1e-20));
     let l = vec3f(0.32, 0.82, 0.47);
     let relief = clamp(1.0 + 0.9*(dot(nm,l) - dot(n,l)), 0.65, 1.35);
-    return relief * mix(1.0, m.a, 0.5);
+    return relief * mix(1.0, m.a, 0.5*fade);
 }
 )";
       fragmentFnPre += fmt::format(R"(
