@@ -1751,9 +1751,9 @@ std::string build_shader_source(const ShaderConfig& config, DstAlphaMode dstAlph
       uvIn = fmt::format("tex{0}_uv", underlying(stage.texCoordId));
     }
 
-    fragmentFnPre += fmt::format("\n    var sampled{0} = {3}(tex{1}, tex{1}_samp, {2}, ubuf.tex{1}_size_bias.z);", i,
-                                 underlying(stage.texMapId), uvIn,
-                                 config.sharpHud ? "hud_sample" : "textureSampleBias");
+    fragmentFnPre += fmt::format("\n    var sampled{0} = {3}(tex{1}, tex{1}_samp, {2}, ubuf.tex{1}_size_bias.{4});", i,
+                                 underlying(stage.texMapId), uvIn, config.sharpHud ? "hud_sample" : "hd_sample",
+                                 config.sharpHud ? "z" : "zw");
   }
 
   if (info.usesPTTexMtx.any()) {
@@ -2055,6 +2055,33 @@ fn relief_shade(p: vec3f, uv: vec2f, m: vec4f) -> f32 {
     }
   }
 
+  if (!config.sharpHud) {
+    // HD replacement textures (bw.y > 0, the half width in pixels) seen at a grazing angle: detail that is
+    // sharp along the view direction lands on single screen rows and reads as scan lines. Widen the filter
+    // along the footprint's long axis only; across it, and on surfaces seen face on, sampling is unchanged.
+    texBindings += R"""(
+fn hd_sample(t: texture_2d<f32>, s: sampler, uv: vec2f, bw: vec2f) -> vec4f {
+    let dx = dpdx(uv);
+    let dy = dpdy(uv);
+    let base = textureSampleBias(t, s, uv, bw.x);
+    if (bw.y <= 0.0) { return base; }
+    let size = vec2f(textureDimensions(t, 0));
+    let lx = length(dx * size);
+    let ly = length(dy * size);
+    let hi = max(lx, ly);
+    let w = smoothstep(1.5, 3.0, hi / max(min(lx, ly), 1.0e-6)) * smoothstep(0.35, 1.0, hi);
+    if (w <= 0.0) { return base; }
+    // Seven taps one pixel apart with tent weights: no gaps along the axis, so nothing aliases back.
+    let o = select(dx, dy, ly > lx) * (bw.y / 3.0);
+    var c = 4.0 * base;
+    for (var k = 1; k <= 3; k++) {
+        let d = o * f32(k);
+        c += f32(4 - k) * (textureSampleGrad(t, s, uv - d, dx, dy) + textureSampleGrad(t, s, uv + d, dx, dy));
+    }
+    return mix(base, c / 16.0, w);
+}
+)""";
+  }
   if (config.sharpHud) {
     // HUD texture reconstruction for magnified 2D art (text, icons, reticles). The GX texture is still
     // sampled normally; where it is magnified, its alpha silhouette is rebuilt as an isocontour of the
