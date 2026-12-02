@@ -621,7 +621,8 @@ const TextureWithSampler& apply(const wgpu::CommandEncoder& encoder, const Textu
     for (unsigned i = 0; i < 3; ++i) un.sunDir[i] = sun[i] / len;
     un.sunDir[3] = shadows ? 1.f : 0.f;
     const auto sunColor = frame.sunValid ? frame.sunColor : std::array<float, 3>{1.f, 0.95f, 0.86f};
-    for (unsigned i = 0; i < 3; ++i) un.sunColor[i] = volumetric ? sunColor[i] : 0.f;
+    // Shafts need a medium: without authored fog they would only lift the scene's blacks.
+    for (unsigned i = 0; i < 3; ++i) un.sunColor[i] = volumetric && frame.fogValid ? sunColor[i] : 0.f;
     un.sunColor[3] = ao ? 1.f : 0.f;
     const auto fogColor = frame.fogValid ? frame.fogColor : std::array<float, 3>{0.55f, 0.6f, 0.68f};
     for (unsigned i = 0; i < 3; ++i) un.fogColor[i] = fogColor[i];

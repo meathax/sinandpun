@@ -466,7 +466,9 @@ fn fs_bounce(in: VertexOutput) -> @location(0) vec4<f32> {
         let indirectLuma = dot(indirect,luma);
         let g = strength * indirectLuma / (0.20+indirectLuma);
         let g0 = strength * 0.06 / 0.26;
-        let fill = 0.45*g/(1.0+g) - 0.45*g0/(1.0+g0);
+        // Never negative: little bounce means open space (a plain under the sky), not an enclosed corner,
+        // and must leave the authored colour alone. Only measured contact occlusion below may darken.
+        let fill = max(0.45*g/(1.0+g) - 0.45*g0/(1.0+g0), 0.0);
         // RT alpha is near-hit coverage; screen alpha is the horizon angle.
         let contact = select(smoothstep(0.04,0.40,occlusion),smoothstep(0.30,0.85,occlusion),rt);
         let delta = clamp(1.6*fill - (0.08+0.025*strength)*contact, -0.24, 0.30);
