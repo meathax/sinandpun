@@ -727,7 +727,12 @@ const TextureWithSampler& apply(const wgpu::CommandEncoder& encoder, const Textu
   // QA: SIN_SCENEFX_DUMP=<prefix> writes the input and output of every 300th native frame (raw 4-byte texels,
   // surface format) so effects can be compared on the very same frame.
   static const char* dump = std::getenv("SIN_SCENEFX_DUMP");
-  if (dump && *dump && !replay && g.frame % 300 == 150) {
+  // SIN_SCENEFX_DUMP_BURST=<n> dumps n consecutive native frames from there (frame-to-frame flicker checks).
+  static const uint32_t burst = [] {
+    const char* v = std::getenv("SIN_SCENEFX_DUMP_BURST");
+    return v && *v ? std::clamp<uint32_t>(uint32_t(std::atoi(v)), 1u, 60u) : 1u;
+  }();
+  if (dump && *dump && !replay && g.frame % 300 >= 150 && g.frame % 300 < 150 + burst) {
     const uint32_t pitch = (w * 4 + 255) & ~255u;
     for (auto [texture, tag] : {std::pair{lit.texture, "in"}, std::pair{g.output.texture, "out"}}) {
       if (!(texture.GetUsage() & wgpu::TextureUsage::CopySrc)) continue;
