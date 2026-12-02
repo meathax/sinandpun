@@ -193,7 +193,15 @@ fn depth_normal(p: vec2i, c: vec3f) -> vec3f {
     let c = load_eye(p);
     let n = depth_normal(p,c);
     let z = -c.z;
-    let noise = hash2(pos.xy);
+    // 4x4 interleaved sampling: each pixel of a 4x4 block takes a different one of 16 stratified samples
+    // (Bayer order), and the filter (box4 x box4) averages exactly one full set, so no noise pattern
+    // survives on smooth surfaces. Interleaved gradient noise left diagonal stripes through the blur.
+    let cx = vec2u(hp) & vec2u(3u);
+    let b0 = ((cx.x & 1u)*2u) ^ ((cx.y & 1u)*3u);
+    let b1 = ((cx.x >> 1u)*2u) ^ ((cx.y >> 1u)*3u);
+    let si = f32(b0*4u + b1);
+    let sa = si*2.39996323;
+    let su = (si+0.5)/16.0;
     let tangent = normalize(cross(select(vec3f(0,1,0),vec3f(1,0,0),abs(n.y)>0.9),n));
     let bitangent = cross(n,tangent);
     let origin = c + n*max(0.012, z*0.0015);
@@ -209,9 +217,7 @@ fn depth_normal(p: vec2i, c: vec3f) -> vec3f {
             let lb = cross(l,lt);
             let reach = clamp(z*6.0, 300.0, 8000.0);
             let contact = clamp(z*0.04, 0.6, 8.0);
-            let a = 3.14159265*noise;
-            let r = 0.018*sqrt(fract(noise*7.31+0.5));
-            let o = (lt*cos(a)+lb*sin(a))*r;
+            let o = (lt*cos(sa)+lb*sin(sa))*(0.018*sqrt(su));
             let hit0 = trace_shadow(origin, normalize(l + o), reach, contact);
             let hit1 = trace_shadow(origin, normalize(l - 0.6*o), reach, contact);
             sun = 1.0 - 0.5*(select(0.0, 1.0, hit0) + select(0.0, 1.0, hit1));
@@ -220,8 +226,8 @@ fn depth_normal(p: vec2i, c: vec3f) -> vec3f {
     var ambient = 1.0;
     if (u.sun_color.w > 0.0) {
         // One cosine-weighted ray; neighbours use rotated directions and the filter averages them.
-        let a = 6.2831853*fract(noise*1.618034 + 0.25*f32((hp.x+hp.y*2)&3));
-        let r2 = fract(noise*3.7+0.37)*0.85+0.1;
+        let a = sa + 1.0;
+        let r2 = su*0.85+0.1;
         let r = sqrt(r2);
         let d = normalize(tangent*cos(a)*r + bitangent*sin(a)*r + n*sqrt(1.0-r2));
         let reach = clamp(z*0.06, 0.25, 60.0);
@@ -231,7 +237,8 @@ fn depth_normal(p: vec2i, c: vec3f) -> vec3f {
     return vec4f(sun, ambient, clamp(ndl,0.0,1.0), 1.0);
 }
 
-// Depth-aware 7x7 blur of the half-resolution trace.
+// Depth-aware 7x7 tent (= 4x4 box convolved with itself) of the half-resolution trace: it nulls the
+// 4x4 interleaved sample pattern exactly.
 @fragment fn fs_filter(@builtin(position) pos: vec4f) -> @location(0) vec4f {
     let hp = vec2i(pos.xy);
     let hdim = vec2i(textureDimensions(aux));
@@ -247,7 +254,7 @@ fn depth_normal(p: vec2i, c: vec3f) -> vec3f {
         if (tap.a <= 0.0) { continue; }
         let zq = eye_depth_raw(textureLoad(depth,min(q*2,dim-1),0).r);
         let e = abs(zq-z)/max(z,1e-4);
-        let w = exp2(-0.18*f32(x*x+y*y)) / (1.0+2500.0*e*e);
+        let w = f32((4-abs(x))*(4-abs(y))) / (1.0+2500.0*e*e);
         sum += w*tap.rgb;
         total += w;
     }}
