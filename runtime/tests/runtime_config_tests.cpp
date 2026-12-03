@@ -105,12 +105,12 @@ int main() {
             const std::string value = enabled ? "true" : "false";
             std::istringstream settings("[video]\nenhancements_enabled = " + value + "\nenhanced_bloom = " + value +
                                         "\nper_pixel_lighting = " + value + "\nstage_atmosphere = " + value +
-                                        "\nstrong_bounce = " + value + "\nretain_culled_gi = " + value + "\nray_traced_gi = " + value + "\nglobal_illumination = " + value + "\nambient_occlusion = " + value + "\nsharpening_enabled = " + value +
+                                        "\nstrong_bounce = " + value + "\nglobal_illumination = " + value + "\nambient_occlusion = " + value + "\nsharpening_enabled = " + value +
                                         "\nprojected_caustics = " + value + "\nsurface_highlights = " + value + "\nprobe_materials = " + value + "\ncombat_light = " + value + "\ncontact_shadow = " + value);
             const auto parsed = RuntimeConfigFile::ParseConfig(settings, "enhancements.toml");
             if (!Require(parsed.enhancementsEnabled == enabled && parsed.enhancedBloom == enabled &&
                          parsed.pixelLighting == enabled && parsed.stageAtmosphere == enabled &&
-                         parsed.strongBounce == enabled && parsed.retainCulledGi == enabled && parsed.rayTracedGi == enabled && parsed.globalIllumination == enabled && parsed.ambientOcclusion == enabled && parsed.sharpeningEnabled == enabled &&
+                         parsed.strongBounce == enabled && parsed.globalIllumination == enabled && parsed.ambientOcclusion == enabled && parsed.sharpeningEnabled == enabled &&
                          parsed.projectedCaustics == enabled && parsed.surfaceHighlights == enabled &&
                          parsed.probeMaterials == enabled && parsed.combatLight == enabled && parsed.contactShadow == enabled,
                          "enhancements switch mismatch")) return 1;

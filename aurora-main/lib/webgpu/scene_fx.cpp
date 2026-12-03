@@ -13,11 +13,9 @@
 #include <string_view>
 #include <vector>
 
-static std::atomic<bool> s_shadows{false}, s_ao{false}, s_lights{false}, s_volumetrics{false};
-// Set when the pipelines cannot be built: the GX thread must then stop hiding the game's blob shadows
-// and recording geometry for effects that will never draw.
+static std::atomic<bool> s_ao{false}, s_lights{false}, s_volumetrics{false};
+// Set when the pipelines cannot be built: the GX thread must then stop recording geometry for effects that will never draw.
 static std::atomic<bool> s_unavailable{false};
-extern "C" void aurora_set_rt_shadows(bool enabled) { s_shadows.store(enabled); }
 extern "C" void aurora_set_rt_ambient_occlusion(bool enabled) { s_ao.store(enabled); }
 extern "C" void aurora_set_dynamic_lights(bool enabled) { s_lights.store(enabled); }
 extern "C" void aurora_set_volumetric_lighting(bool enabled) { s_volumetrics.store(enabled); }
@@ -39,8 +37,8 @@ struct alignas(16) GpuLight {
 struct alignas(16) Uniforms {
   float size[4];       // full w, h, half w, half h
   float projection[4]; // GX projection terms (see gpu.cpp eye_depth/eye_position)
-  float center[4];     // screen center xy, frame counter, unused
-  float sunDir[4];     // view space towards light, w = shadow strength (0 = off)
+  float center[4];     // screen center xy, authored fog present, split-screen QA
+  float sunDir[4];     // view space towards light, w unused (0)
   float sunColor[4];   // rgb, w = AO strength (0 = off)
   float fogColor[4];   // rgb, w = volumetric strength (0 = off)
   float fogParams[4];  // near, far, density, height falloff
@@ -94,7 +92,8 @@ fn tri_hit(o: vec3f, d: vec3f, t: Tri) -> f32 {
     return dot(ac,q)/det;
 }
 // Closest hit distance along d (unit) within reach, or reach when nothing is hit.
-fn trace(o: vec3f, d: vec3f, reach: f32, any_hit: bool) -> f32 {
+// skip_objects ignores actor/prop triangles (negative red), leaving only scenery.
+fn trace(o: vec3f, d: vec3f, reach: f32, any_hit: bool, skip_objects: bool) -> f32 {
     let inv = 1.0/select(d,vec3f(1e-7),abs(d)<vec3f(1e-7));
     var best = reach;
     var id = 0u;
@@ -109,7 +108,9 @@ fn trace(o: vec3f, d: vec3f, reach: f32, any_hit: bool) -> f32 {
             id = n.escape;
         } else {
             for (var j=0u; j<(n.leaf & 7u); j++) {
-                let t = tri_hit(o,d,tris[(n.leaf >> 3u)+j]);
+                let tri = tris[(n.leaf >> 3u)+j];
+                if (skip_objects && tri.red < 0.0) { continue; }
+                let t = tri_hit(o,d,tri);
                 if (t > 0.0 && t < best) {
                     best = t;
                     if (any_hit) { return best; }
@@ -120,8 +121,7 @@ fn trace(o: vec3f, d: vec3f, reach: f32, any_hit: bool) -> f32 {
     }
     return best;
 }
-// Sun shadow rays: objects (actors, props; negative red) occlude at any distance; scenery only within
-// `contact`, because its large-scale lighting is already baked into the original art.
+// Any-hit ray: objects (actors, props; negative red) hit at any distance, scenery only within `contact`.
 fn trace_shadow(o: vec3f, d: vec3f, reach: f32, contact: f32) -> bool {
     let inv = 1.0/select(d,vec3f(1e-7),abs(d)<vec3f(1e-7));
     var id = 0u;
@@ -182,7 +182,7 @@ fn depth_normal(p: vec2i, c: vec3f) -> vec3f {
     return n*inverseSqrt(max(dot(n,n),1e-20));
 }
 
-// Half resolution: r = sun visibility, g = ambient visibility, b = N.L to the sun, a = coverage.
+// Half resolution: r = 1 (unused), g = ambient visibility, b = 0 (unused), a = coverage.
 @fragment fn fs_trace(@builtin(position) pos: vec4f) -> @location(0) vec4f {
     let hp = vec2i(pos.xy);
     let dim = full_dim();
@@ -193,45 +193,40 @@ fn depth_normal(p: vec2i, c: vec3f) -> vec3f {
     let c = load_eye(p);
     let n = depth_normal(p,c);
     let z = -c.z;
-    let noise = hash2(pos.xy);
+    // 4x4 interleaved sampling: each pixel of a 4x4 block takes a different one of 16 stratified samples
+    // (Bayer order), and the filter (box4 x box4) averages exactly one full set, so no noise pattern
+    // survives on smooth surfaces. Interleaved gradient noise left diagonal stripes through the blur.
+    let cx = vec2u(hp) & vec2u(3u);
+    let b0 = ((cx.x & 1u)*2u) ^ ((cx.y & 1u)*3u);
+    let b1 = ((cx.x >> 1u)*2u) ^ ((cx.y >> 1u)*3u);
+    let si = f32(b0*4u + b1);
+    let sa = si*2.39996323;
+    let su = (si+0.5)/16.0;
     let tangent = normalize(cross(select(vec3f(0,1,0),vec3f(1,0,0),abs(n.y)>0.9),n));
     let bitangent = cross(n,tangent);
     let origin = c + n*max(0.012, z*0.0015);
-    var sun = 1.0;
-    var ndl = 0.0;
-    if (u.sun_dir.w > 0.0) {
-        let l = normalize(u.sun_dir.xyz);
-        ndl = dot(n,l);
-        if (ndl > 0.0) {
-            // Soft shadow: two stratified rays inside a ~1 degree cone (opposite half-discs), the filter
-            // integrates the rest of the penumbra. Two rays halve the speckle of a single jittered ray.
-            let lt = normalize(cross(select(vec3f(0,1,0),vec3f(1,0,0),abs(l.y)>0.9),l));
-            let lb = cross(l,lt);
-            let reach = clamp(z*6.0, 300.0, 8000.0);
-            let contact = clamp(z*0.04, 0.6, 8.0);
-            let a = 3.14159265*noise;
-            let r = 0.018*sqrt(fract(noise*7.31+0.5));
-            let o = (lt*cos(a)+lb*sin(a))*r;
-            let hit0 = trace_shadow(origin, normalize(l + o), reach, contact);
-            let hit1 = trace_shadow(origin, normalize(l - 0.6*o), reach, contact);
-            sun = 1.0 - 0.5*(select(0.0, 1.0, hit0) + select(0.0, 1.0, hit1));
-        }
-    }
+    // Actors and props (object triangles) keep their authored shading: their low-poly shells, hair cards and
+    // each other would otherwise print hard blotches on skin and cloth. Scenery still grounds them through
+    // ambient occlusion. A short primary-ray probe finds the tag.
+    let view = normalize(c);
+    let probe = max(0.05, z*0.004);
+    let actor = trace_shadow(c - view*probe, view, 2.0*probe, 0.0);
     var ambient = 1.0;
     if (u.sun_color.w > 0.0) {
         // One cosine-weighted ray; neighbours use rotated directions and the filter averages them.
-        let a = 6.2831853*fract(noise*1.618034 + 0.25*f32((hp.x+hp.y*2)&3));
-        let r2 = fract(noise*3.7+0.37)*0.85+0.1;
+        let a = sa + 1.0;
+        let r2 = su*0.85+0.1;
         let r = sqrt(r2);
         let d = normalize(tangent*cos(a)*r + bitangent*sin(a)*r + n*sqrt(1.0-r2));
         let reach = clamp(z*0.06, 0.25, 60.0);
-        let t = trace(origin, d, reach, false);
+        let t = trace(origin, d, reach, false, actor);
         ambient = smoothstep(0.0, 1.0, t/reach);
     }
-    return vec4f(sun, ambient, clamp(ndl,0.0,1.0), 1.0);
+    return vec4f(1.0, ambient, 0.0, 1.0);
 }
 
-// Depth-aware 7x7 blur of the half-resolution trace.
+// Depth-aware 7x7 tent (= 4x4 box convolved with itself) of the half-resolution trace: it nulls the
+// 4x4 interleaved sample pattern exactly.
 @fragment fn fs_filter(@builtin(position) pos: vec4f) -> @location(0) vec4f {
     let hp = vec2i(pos.xy);
     let hdim = vec2i(textureDimensions(aux));
@@ -247,7 +242,7 @@ fn depth_normal(p: vec2i, c: vec3f) -> vec3f {
         if (tap.a <= 0.0) { continue; }
         let zq = eye_depth_raw(textureLoad(depth,min(q*2,dim-1),0).r);
         let e = abs(zq-z)/max(z,1e-4);
-        let w = exp2(-0.18*f32(x*x+y*y)) / (1.0+2500.0*e*e);
+        let w = f32((4-abs(x))*(4-abs(y))) / (1.0+2500.0*e*e);
         sum += w*tap.rgb;
         total += w;
     }}
@@ -275,7 +270,7 @@ fn slice_of(z: f32) -> f32 {
         let c = load_eye(p);
         z = -c.z;
         let n = depth_normal(p,c);
-        if (u.sun_dir.w > 0.0 || u.sun_color.w > 0.0) {
+        if (u.sun_color.w > 0.0) {
             // Joint bilateral upsample of the filtered trace.
             let hdim = vec2i(textureDimensions(aux));
             let g = vec2f(p)*0.5 - 0.25;
@@ -293,13 +288,8 @@ fn slice_of(z: f32) -> f32 {
                 total += w;
             }}
             let t = select(vec3f(1,1,0), acc/total, total > 1e-4);
-            let ndl = dot(n, normalize(u.sun_dir.xyz));
-            // Only surfaces the authored light reaches can lose it; faces turned away are already dark.
-            let shadow = (1.0-t.r) * smoothstep(0.0, 0.3, ndl) * u.sun_dir.w;
             let occlusion = (1.0-t.g) * u.sun_color.w;
-            // Shadowed light keeps a cool sky fill instead of turning grey.
-            let fill = mix(vec3f(1.0), vec3f(0.82,0.88,1.0), shadow);
-            lit = lit * (1.0 - 0.62*shadow) * fill * (1.0 - 0.55*occlusion);
+            lit = lit * (1.0 - 0.55*occlusion);
         }
         let count = u32(u.up.w);
         if (count > 0u) {
@@ -360,11 +350,12 @@ fn phase_hg(c: f32, g: f32) -> f32 {
     let density = u.fog_params.z * exp(-max(height,0.0)*u.fog_params.w);
     // Ambient in-scatter equals the authored fog colour, so haze converges to the game's own fog instead
     // of darkening; sun shafts and glow halos are added on top.
-    var light = u.fog_color.rgb * 0.4;
-    if (u.sun_dir.w > 0.0 || u.sun_color.x+u.sun_color.y+u.sun_color.z > 0.0) {
+    // Only where the game authored fog (center.z): an unfogged scene gets shafts and halos, not invented haze.
+    var light = u.fog_color.rgb * 0.4 * u.center.z;
+    if (u.sun_color.x+u.sun_color.y+u.sun_color.z > 0.0) {
         let l = normalize(u.sun_dir.xyz);
         let reach = clamp(z*6.0, 300.0, 8000.0);
-        let visible = select(1.0, 0.0, trace(p, l, reach, true) < reach);
+        let visible = select(1.0, 0.0, trace(p, l, reach, true, false) < reach);
         light += u.sun_color.rgb * visible * phase_hg(dot(-view,l), 0.6) * 2.2;
     }
     let count = u32(u.up.w);
@@ -399,7 +390,7 @@ fn phase_hg(c: f32, g: f32) -> f32 {
         let added = scatter*u.fog_color.w;
         let m = max(added.r, max(added.g, added.b));
         let compressed = added * select(1.0, (0.3 + (m-0.3)/(1.0+2.0*(m-0.3)))/max(m,1e-5), m > 0.3);
-        textureStore(dst, vec3u(id.xy, s), vec4f(compressed, mix(1.0, transmittance, u.fog_color.w)));
+        textureStore(dst, vec3u(id.xy, s), vec4f(compressed, mix(1.0, transmittance, u.fog_color.w*u.center.z)));
     }
 }
 )";
@@ -419,7 +410,7 @@ struct State {
   wgpu::Sampler linear;
   Target traced, filtered, injected, volume, dummyVolume;
   TextureWithSampler output;
-  wgpu::Buffer nodes, triangles; // only when RTGI did not upload this frame
+  wgpu::Buffer nodes, triangles;
   Uniforms last{};
   bool haveLast = false;
   struct Dump { wgpu::Buffer buffer; uint32_t pitch, w, h; std::string path; };
@@ -546,17 +537,16 @@ void fullscreen(const wgpu::CommandEncoder& encoder, const wgpu::RenderPipeline&
 } // namespace
 
 static bool available() noexcept { return !s_unavailable.load(std::memory_order_relaxed); }
-bool shadows_enabled() noexcept { return s_shadows.load(std::memory_order_relaxed) && available(); }
 bool ambient_occlusion_enabled() noexcept { return s_ao.load(std::memory_order_relaxed) && available(); }
 bool lights_enabled() noexcept { return s_lights.load(std::memory_order_relaxed) && available(); }
 bool volumetrics_enabled() noexcept { return s_volumetrics.load(std::memory_order_relaxed) && available(); }
-bool needs_geometry() noexcept { return shadows_enabled() || ambient_occlusion_enabled() || volumetrics_enabled(); }
+bool needs_geometry() noexcept { return ambient_occlusion_enabled() || volumetrics_enabled(); }
 bool any_enabled() noexcept { return needs_geometry() || lights_enabled(); }
 
 const TextureWithSampler& apply(const wgpu::CommandEncoder& encoder, const TextureWithSampler& lit,
                                 const wgpu::TextureView& depth, std::array<float, 4> projection,
                                 std::array<float, 2> screenCenter, std::span<const rtgi::Triangle> triangles,
-                                std::span<const rtgi::Node> nodes, bool bvhUploaded, const Frame& frame, bool replay) {
+                                std::span<const rtgi::Node> nodes, const Frame& frame, bool replay) {
   if (!any_enabled() || !depth || !lit.view || !build()) return lit;
   if (!replay && !g.pendingDumps.empty()) {
     // Copies recorded last frame have been submitted by now.
@@ -577,8 +567,7 @@ const TextureWithSampler& apply(const wgpu::CommandEncoder& encoder, const Textu
   if (replay && !g.haveLast) return lit;
   const uint32_t w = lit.size.width, h = lit.size.height;
   const uint32_t hw = (w + 1) / 2, hh = (h + 1) / 2;
-  const bool haveBvh = bvhUploaded || !nodes.empty();
-  const bool shadows = shadows_enabled() && haveBvh;
+  const bool haveBvh = !nodes.empty();
   const bool ao = ambient_occlusion_enabled() && haveBvh;
   const bool volumetric = volumetrics_enabled();
 
@@ -590,7 +579,8 @@ const TextureWithSampler& apply(const wgpu::CommandEncoder& encoder, const Textu
     std::memcpy(un.projection, projection.data(), sizeof(un.projection));
     un.center[0] = screenCenter[0];
     un.center[1] = screenCenter[1];
-    un.center[2] = float(g.frame++ & 3u);
+    ++g.frame;
+    un.center[2] = frame.fogValid ? 1.f : 0.f; // authored fog present: ambient haze and extinction allowed
     static const bool split = [] { const char* v = std::getenv("SIN_SCENEFX_SPLIT"); return v && *v == '1'; }();
     un.center[3] = split ? 1.f : 0.f;
     // Stage light: authored GX directional light when the main pass used one, else a high default.
@@ -601,9 +591,10 @@ const TextureWithSampler& apply(const wgpu::CommandEncoder& encoder, const Textu
     }
     const float len = std::max(1e-6f, std::hypot(sun[0], sun[1], sun[2]));
     for (unsigned i = 0; i < 3; ++i) un.sunDir[i] = sun[i] / len;
-    un.sunDir[3] = shadows ? 1.f : 0.f;
+    un.sunDir[3] = 0.f;
     const auto sunColor = frame.sunValid ? frame.sunColor : std::array<float, 3>{1.f, 0.95f, 0.86f};
-    for (unsigned i = 0; i < 3; ++i) un.sunColor[i] = volumetric ? sunColor[i] : 0.f;
+    // Shafts need a medium: without authored fog they would only lift the scene's blacks.
+    for (unsigned i = 0; i < 3; ++i) un.sunColor[i] = volumetric && frame.fogValid ? sunColor[i] : 0.f;
     un.sunColor[3] = ao ? 1.f : 0.f;
     const auto fogColor = frame.fogValid ? frame.fogColor : std::array<float, 3>{0.55f, 0.6f, 0.68f};
     for (unsigned i = 0; i < 3; ++i) un.fogColor[i] = fogColor[i];
@@ -639,9 +630,9 @@ const TextureWithSampler& apply(const wgpu::CommandEncoder& encoder, const Textu
   g_queue.WriteBuffer(replay ? g.replayUniform : g.uniform, 0, &un, sizeof(un));
   const auto& uniform = replay ? g.replayUniform : g.uniform;
 
-  wgpu::Buffer nodeBuffer = bvhUploaded ? gi_node_buffer() : g.nodes;
-  wgpu::Buffer triangleBuffer = bvhUploaded ? gi_triangle_buffer() : g.triangles;
-  if (!replay && !bvhUploaded && !nodes.empty()) {
+  wgpu::Buffer nodeBuffer = g.nodes;
+  wgpu::Buffer triangleBuffer = g.triangles;
+  if (!replay && !nodes.empty()) {
     g_queue.WriteBuffer(g.nodes, 0, nodes.data(), std::min(nodes.size_bytes(), sizeof(rtgi::Node) * rtgi::TriangleLimit));
     g_queue.WriteBuffer(g.triangles, 0, triangles.data(),
                         std::min(triangles.size_bytes(), sizeof(rtgi::Triangle) * rtgi::TriangleLimit));
@@ -699,7 +690,7 @@ const TextureWithSampler& apply(const wgpu::CommandEncoder& encoder, const Textu
   const auto& volumeView = volumetric && g.volume.view ? g.volume.view : g.dummyVolume.view;
 
   if (!replay) {
-    if (shadows || ao) {
+    if (ao) {
       fullscreen(encoder, g.trace, g.traced.view, renderGroup(g.filtered.view, volumeView), "Scene FX trace");
       fullscreen(encoder, g.filter, g.filtered.view, renderGroup(g.traced.view, volumeView), "Scene FX filter");
     }
@@ -720,7 +711,12 @@ const TextureWithSampler& apply(const wgpu::CommandEncoder& encoder, const Textu
   // QA: SIN_SCENEFX_DUMP=<prefix> writes the input and output of every 300th native frame (raw 4-byte texels,
   // surface format) so effects can be compared on the very same frame.
   static const char* dump = std::getenv("SIN_SCENEFX_DUMP");
-  if (dump && *dump && !replay && g.frame % 300 == 150) {
+  // SIN_SCENEFX_DUMP_BURST=<n> dumps n consecutive native frames from there (frame-to-frame flicker checks).
+  static const uint32_t burst = [] {
+    const char* v = std::getenv("SIN_SCENEFX_DUMP_BURST");
+    return v && *v ? std::clamp<uint32_t>(uint32_t(std::atoi(v)), 1u, 60u) : 1u;
+  }();
+  if (dump && *dump && !replay && g.frame % 300 >= 150 && g.frame % 300 < 150 + burst) {
     const uint32_t pitch = (w * 4 + 255) & ~255u;
     for (auto [texture, tag] : {std::pair{lit.texture, "in"}, std::pair{g.output.texture, "out"}}) {
       if (!(texture.GetUsage() & wgpu::TextureUsage::CopySrc)) continue;

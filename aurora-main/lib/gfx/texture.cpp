@@ -369,17 +369,32 @@ wgpu::SamplerDescriptor TextureBind::get_descriptor() const noexcept {
   float minLod = texObj.min_lod();
   float maxLod = texObj.max_lod();
   u16 maxAnisotropy = wgpu_aniso(texObj.max_aniso());
+  bool replacementMips = false;
   if (ref && ref->isReplacement) {
     minLod = 0.f;
     maxLod = 1000.f;
-    if (!mipsEnabled) {
+    if (ref->mipCount > 1) {
+      // A replacement is several times the authored size, so it is minified where the original was not.
+      // The game's own filter (often no mipmapping, nearest mip, no anisotropy) then aliases fine detail
+      // into moire grids and lines on grazing surfaces: always filter its chain trilinearly, with the
+      // user's anisotropy unless the art asks for point magnification.
+      replacementMips = true;
+      minFilter = wgpu::FilterMode::Linear;
+      mipFilter = wgpu::MipmapFilterMode::Linear;
+      if (magFilter == wgpu::FilterMode::Linear)
+        maxAnisotropy = std::max<u16>({maxAnisotropy, webgpu::g_graphicsConfig.textureAnisotropy, u16(1)});
+    } else if (!mipsEnabled) {
       mipFilter = wgpu::MipmapFilterMode::Nearest;
     }
   } else if (mipFilter == wgpu::MipmapFilterMode::Undefined) {
     minLod = 0.f;
     maxLod = 0.f;
   }
-  if ((ref && ref->hasArbitraryMips) || !mipsEnabled) {
+  // The game asks for no anisotropy on most mipmapped world textures (GX_ANISO_1), which leaves them
+  // trilinear only and soft at a distance: apply the user's setting to every smoothly filtered mip chain.
+  if (mipsEnabled && magFilter == wgpu::FilterMode::Linear && minFilter == wgpu::FilterMode::Linear)
+    maxAnisotropy = std::max<u16>({maxAnisotropy, webgpu::g_graphicsConfig.textureAnisotropy, u16(1)});
+  if ((ref && ref->hasArbitraryMips) || (!mipsEnabled && !replacementMips)) {
     maxAnisotropy = 1;
   } else if (maxAnisotropy > 1) {
     magFilter = wgpu::FilterMode::Linear;

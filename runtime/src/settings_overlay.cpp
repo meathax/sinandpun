@@ -308,15 +308,12 @@ bool g_enhancementsEnabled = RuntimeConfigFile::EnhancementsEnabled();
 bool g_sharpeningEnabled = RuntimeConfigFile::SharpeningEnabled();
 bool g_ambientOcclusion = RuntimeConfigFile::AmbientOcclusion();
 bool g_globalIllumination = RuntimeConfigFile::GlobalIllumination();
-bool g_rayTracedGi = RuntimeConfigFile::RayTracedGi();
-bool g_retainCulledGi = RuntimeConfigFile::RetainCulledGi();
 bool g_strongBounce = RuntimeConfigFile::StrongBounce();
 bool g_projectedCaustics = RuntimeConfigFile::ProjectedCaustics();
 bool g_surfaceHighlights = RuntimeConfigFile::SurfaceHighlights();
 bool g_probeMaterials = RuntimeConfigFile::ProbeMaterials();
 bool g_combatLight = RuntimeConfigFile::CombatLight();
 bool g_contactShadow = RuntimeConfigFile::ContactShadow();
-bool g_rtShadows = RuntimeConfigFile::RtShadows();
 bool g_materialMaps = RuntimeConfigFile::MaterialMaps();
 bool g_rtAmbientOcclusion = RuntimeConfigFile::RtAmbientOcclusion();
 bool g_dynamicLights = RuntimeConfigFile::DynamicLights();
@@ -381,15 +378,12 @@ void ApplyUpscaler() {
     GX_SYNC_INLINE();
     aurora_set_ambient_occlusion(g_enhancementsEnabled && g_ambientOcclusion);
     aurora_set_global_illumination(g_enhancementsEnabled && g_globalIllumination);
-    aurora_set_ray_traced_gi(g_enhancementsEnabled && g_rayTracedGi);
-    aurora_set_retain_culled_gi(g_enhancementsEnabled && g_rayTracedGi && g_retainCulledGi);
     aurora_set_strong_bounce(g_enhancementsEnabled && g_strongBounce);
     aurora_set_projected_caustics(g_enhancementsEnabled && g_projectedCaustics);
     aurora_set_surface_highlights(g_enhancementsEnabled && g_surfaceHighlights);
     aurora_set_probe_materials(g_enhancementsEnabled && g_probeMaterials);
     aurora_set_combat_light(g_enhancementsEnabled && g_combatLight);
     aurora_set_contact_shadow(g_enhancementsEnabled && g_contactShadow);
-    aurora_set_rt_shadows(g_enhancementsEnabled && g_rtShadows);
     aurora_set_material_maps(g_enhancementsEnabled && g_materialMaps);
     aurora_set_rt_ambient_occlusion(g_enhancementsEnabled && g_rtAmbientOcclusion);
     aurora_set_dynamic_lights(g_enhancementsEnabled && g_dynamicLights);
@@ -503,15 +497,12 @@ struct GraphicsState {
     bool sharpeningEnabled = g_sharpeningEnabled;
     bool ambientOcclusion = g_ambientOcclusion;
     bool globalIllumination = g_globalIllumination;
-    bool rayTracedGi = g_rayTracedGi;
-    bool retainCulledGi = g_retainCulledGi;
     bool strongBounce = g_strongBounce;
     bool projectedCaustics = g_projectedCaustics;
     bool surfaceHighlights = g_surfaceHighlights;
     bool probeMaterials = g_probeMaterials;
     bool combatLight = g_combatLight;
     bool contactShadow = g_contactShadow;
-    bool rtShadows = g_rtShadows;
     bool materialMaps = g_materialMaps;
     bool rtAmbientOcclusion = g_rtAmbientOcclusion;
     bool dynamicLights = g_dynamicLights;
@@ -559,15 +550,12 @@ GraphicsState CurrentGraphicsState() {
         .sharpeningEnabled = g_sharpeningEnabled,
         .ambientOcclusion = g_ambientOcclusion,
         .globalIllumination = g_globalIllumination,
-        .rayTracedGi = g_rayTracedGi,
-        .retainCulledGi = g_retainCulledGi,
         .strongBounce = g_strongBounce,
         .projectedCaustics = g_projectedCaustics,
         .surfaceHighlights = g_surfaceHighlights,
         .probeMaterials = g_probeMaterials,
         .combatLight = g_combatLight,
         .contactShadow = g_contactShadow,
-        .rtShadows = g_rtShadows,
         .materialMaps = g_materialMaps,
         .rtAmbientOcclusion = g_rtAmbientOcclusion,
         .dynamicLights = g_dynamicLights,
@@ -662,15 +650,12 @@ void ApplyGraphicsLive(GraphicsState next) {
     g_sharpeningEnabled = next.sharpeningEnabled;
     g_ambientOcclusion = next.ambientOcclusion;
     g_globalIllumination = next.globalIllumination;
-    g_rayTracedGi = next.rayTracedGi;
-    g_retainCulledGi = next.retainCulledGi;
     g_strongBounce = next.strongBounce;
     g_projectedCaustics = next.projectedCaustics;
     g_surfaceHighlights = next.surfaceHighlights;
     g_probeMaterials = next.probeMaterials;
     g_combatLight = next.combatLight;
     g_contactShadow = next.contactShadow;
-    g_rtShadows = next.rtShadows;
     g_materialMaps = next.materialMaps;
     g_rtAmbientOcclusion = next.rtAmbientOcclusion;
     g_dynamicLights = next.dynamicLights;
@@ -741,20 +726,15 @@ void PersistGraphics(const GraphicsState& state) {
     RuntimeConfigFile::WriteSetting("video", "sharpening_enabled", state.sharpeningEnabled ? "true" : "false");
     userConfig.ambientOcclusion = state.ambientOcclusion;
     userConfig.globalIllumination = state.globalIllumination;
-    userConfig.rayTracedGi = state.rayTracedGi;
-    userConfig.retainCulledGi = state.retainCulledGi;
     userConfig.strongBounce = state.strongBounce;
     RuntimeConfigFile::WriteSetting("video", "ambient_occlusion", state.ambientOcclusion ? "true" : "false");
     RuntimeConfigFile::WriteSetting("video", "global_illumination", state.globalIllumination ? "true" : "false");
-    RuntimeConfigFile::WriteSetting("video", "ray_traced_gi", state.rayTracedGi ? "true" : "false");
-    RuntimeConfigFile::WriteSetting("video", "retain_culled_gi", state.retainCulledGi ? "true" : "false");
     RuntimeConfigFile::WriteSetting("video", "strong_bounce", state.strongBounce ? "true" : "false");
     userConfig.projectedCaustics = state.projectedCaustics;
     userConfig.surfaceHighlights = state.surfaceHighlights;
     userConfig.probeMaterials = state.probeMaterials;
     userConfig.combatLight = state.combatLight;
     userConfig.contactShadow = state.contactShadow;
-    userConfig.rtShadows = state.rtShadows;
     userConfig.materialMaps = state.materialMaps;
     userConfig.rtAmbientOcclusion = state.rtAmbientOcclusion;
     userConfig.dynamicLights = state.dynamicLights;
@@ -765,7 +745,6 @@ void PersistGraphics(const GraphicsState& state) {
     RuntimeConfigFile::WriteSetting("video", "probe_materials", state.probeMaterials ? "true" : "false");
     RuntimeConfigFile::WriteSetting("video", "combat_light", state.combatLight ? "true" : "false");
     RuntimeConfigFile::WriteSetting("video", "contact_shadow", state.contactShadow ? "true" : "false");
-    RuntimeConfigFile::WriteSetting("video", "rt_shadows", state.rtShadows ? "true" : "false");
     RuntimeConfigFile::WriteSetting("video", "material_maps", state.materialMaps ? "true" : "false");
     RuntimeConfigFile::WriteSetting("video", "rt_ambient_occlusion", state.rtAmbientOcclusion ? "true" : "false");
     RuntimeConfigFile::WriteSetting("video", "dynamic_lights", state.dynamicLights ? "true" : "false");
@@ -829,15 +808,12 @@ bool GraphicsDraftDirty() {
              g_graphicsDraft.sharpeningEnabled == g_sharpeningEnabled &&
              g_graphicsDraft.ambientOcclusion == g_ambientOcclusion &&
              g_graphicsDraft.globalIllumination == g_globalIllumination &&
-             g_graphicsDraft.rayTracedGi == g_rayTracedGi &&
-             g_graphicsDraft.retainCulledGi == g_retainCulledGi &&
              g_graphicsDraft.strongBounce == g_strongBounce &&
              g_graphicsDraft.projectedCaustics == g_projectedCaustics &&
              g_graphicsDraft.surfaceHighlights == g_surfaceHighlights &&
              g_graphicsDraft.probeMaterials == g_probeMaterials &&
              g_graphicsDraft.combatLight == g_combatLight &&
              g_graphicsDraft.contactShadow == g_contactShadow &&
-             g_graphicsDraft.rtShadows == g_rtShadows &&
              g_graphicsDraft.materialMaps == g_materialMaps &&
              g_graphicsDraft.rtAmbientOcclusion == g_rtAmbientOcclusion &&
              g_graphicsDraft.dynamicLights == g_dynamicLights &&
@@ -1165,8 +1141,6 @@ void ResetEnhancementsPage() {
     g_sharpeningEnabled = true;
     g_ambientOcclusion = false;
     g_globalIllumination = false;
-    g_rayTracedGi = false;
-    g_retainCulledGi = false;
     // Defaults equal the Medium enhancement preset (same values as the runtime_config.h fallbacks).
     g_strongBounce = false;
     g_projectedCaustics = false;
@@ -1174,7 +1148,6 @@ void ResetEnhancementsPage() {
     g_probeMaterials = false;
     g_combatLight = true;
     g_contactShadow = false;
-    g_rtShadows = false;
     g_materialMaps = true;
     g_rtAmbientOcclusion = false;
     g_dynamicLights = true;
@@ -1193,20 +1166,15 @@ void ResetEnhancementsPage() {
     RuntimeConfigFile::WriteSetting("video", "sharpening_enabled", "true");
     userConfig.ambientOcclusion = false;
     userConfig.globalIllumination = false;
-    userConfig.rayTracedGi = false;
-    userConfig.retainCulledGi = false;
     userConfig.strongBounce = false;
     RuntimeConfigFile::WriteSetting("video", "ambient_occlusion", "false");
     RuntimeConfigFile::WriteSetting("video", "global_illumination", "false");
-    RuntimeConfigFile::WriteSetting("video", "ray_traced_gi", "false");
-    RuntimeConfigFile::WriteSetting("video", "retain_culled_gi", "false");
     RuntimeConfigFile::WriteSetting("video", "strong_bounce", "false");
     userConfig.projectedCaustics = false;
     userConfig.surfaceHighlights = true;
     userConfig.probeMaterials = false;
     userConfig.combatLight = true;
     userConfig.contactShadow = false;
-    userConfig.rtShadows = false;
     userConfig.materialMaps = true;
     userConfig.rtAmbientOcclusion = false;
     userConfig.dynamicLights = true;
@@ -1217,7 +1185,6 @@ void ResetEnhancementsPage() {
     RuntimeConfigFile::WriteSetting("video", "probe_materials", "false");
     RuntimeConfigFile::WriteSetting("video", "combat_light", "true");
     RuntimeConfigFile::WriteSetting("video", "contact_shadow", "false");
-    RuntimeConfigFile::WriteSetting("video", "rt_shadows", "false");
     RuntimeConfigFile::WriteSetting("video", "material_maps", "true");
     RuntimeConfigFile::WriteSetting("video", "rt_ambient_occlusion", "false");
     RuntimeConfigFile::WriteSetting("video", "dynamic_lights", "true");
@@ -1512,12 +1479,9 @@ void VisitPreset(int preset, bool dlss, State& s, Visit visit) {
     visit(s.projectedCaustics, high);
     visit(s.probeMaterials, high);
     visit(s.contactShadow, high);
-    visit(s.rtShadows, high);
     visit(s.rtAmbientOcclusion, high);
     visit(s.volumetricLighting, high);
     visit(s.strongBounce, high);
-    visit(s.rayTracedGi, ultra);
-    visit(s.retainCulledGi, ultra);
     // Screen style is tiered by cost: Low/Medium stay clean, High adds the cheap CRT pass, Ultra the full
     // CRT + cinematic stack. Curvature/vignette stay off. Low/Medium keep the default 65% strength so an
     // untouched config is still recognised as a preset.
@@ -1687,20 +1651,13 @@ void BuildEnhancementsPage(ListView& v) {
              "Darkens creases, corners and contact areas by tracing short rays against the scene geometry.", on);
     v.Toggle("Actor contact shadows", &g_graphicsDraft.contactShadow, false,
              "Softens contact with the ground beneath one active actor shadow.", on);
-    v.Toggle("Ray-traced sun shadows", &g_graphicsDraft.rtShadows, false,
-             "Traces shadows from the stage's main light through the 3D scene, including scenery outside the view.", on);
 
     v.Section("Global illumination");
     v.Toggle("Screen-space global illumination", &g_graphicsDraft.globalIllumination, false,
              "Bounces coloured light between visible surfaces.", on);
-    v.Toggle("Ray-traced global illumination", &g_graphicsDraft.rayTracedGi, false,
-             "Traces bounce light through the 3D scene. Takes priority over screen-space GI.", on);
-    v.Toggle("Retain culled scenery for RTGI", &g_graphicsDraft.retainCulledGi, false,
-             "Keeps recently seen scenery in the ray tracer after it moves outside the view.",
-             g_graphicsDraft.enhancementsEnabled && g_graphicsDraft.rayTracedGi ? 0u : game_ui::kRowDisabled);
     v.Toggle("Dramatic bounce lighting", &g_graphicsDraft.strongBounce, false,
              "Boosts reflected light and colour bleed. Off uses a restrained bounce.",
-             g_graphicsDraft.enhancementsEnabled && (g_graphicsDraft.globalIllumination || g_graphicsDraft.rayTracedGi)
+             g_graphicsDraft.enhancementsEnabled && g_graphicsDraft.globalIllumination
                  ? 0u : game_ui::kRowDisabled);
 
     v.Section("Screen style");

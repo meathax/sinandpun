@@ -21,7 +21,7 @@ VIDEO = {
     "frame_rate": '"uncapped"', "vsync": "false", "vrr": '"off"', "vrr_limiter": "false", "frame_rate_cap": "1000",
     "show_fps": "false", "upscaler": '"off"', "dlss_frame_generation": "false",
     "enhancements_enabled": "true", "ambient_occlusion": "true", "global_illumination": "true",
-    "ray_traced_gi": "true", "retain_culled_gi": "true", "strong_bounce": "true", "projected_caustics": "true",
+    "strong_bounce": "true", "projected_caustics": "true",
     "surface_highlights": "true", "probe_materials": "true", "combat_light": "true", "contact_shadow": "true",
     "stage_atmosphere": "true", "hd_hud": "true", "hd_world": "true", "scene_glow": "true",
     "enhanced_bloom": "true", "generate_mips": "true", "per_pixel_lighting": "true", "sharpening_enabled": "true",

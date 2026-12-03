@@ -82,15 +82,12 @@ struct RuntimeUserConfig {
     std::optional<bool> postFxVignette;
     std::optional<bool> ambientOcclusion;
     std::optional<bool> globalIllumination;
-    std::optional<bool> rayTracedGi;
-    std::optional<bool> retainCulledGi;
     std::optional<bool> strongBounce;
     std::optional<bool> projectedCaustics;
     std::optional<bool> surfaceHighlights;
     std::optional<bool> probeMaterials;
     std::optional<bool> combatLight;
     std::optional<bool> contactShadow;
-    std::optional<bool> rtShadows;
     std::optional<bool> materialMaps;
     std::optional<bool> rtAmbientOcclusion;
     std::optional<bool> dynamicLights;
@@ -998,15 +995,12 @@ inline RuntimeUserConfig ParseConfigDocument(const toml::value& document) {
     config.sharpeningEnabled = FindConfigValue<bool>(document, "video", "sharpening_enabled");
     config.ambientOcclusion = FindConfigValue<bool>(document, "video", "ambient_occlusion");
     config.globalIllumination = FindConfigValue<bool>(document, "video", "global_illumination");
-    config.rayTracedGi = FindConfigValue<bool>(document, "video", "ray_traced_gi");
-    config.retainCulledGi = FindConfigValue<bool>(document, "video", "retain_culled_gi");
     config.strongBounce = FindConfigValue<bool>(document, "video", "strong_bounce");
     config.projectedCaustics = FindConfigValue<bool>(document, "video", "projected_caustics");
     config.surfaceHighlights = FindConfigValue<bool>(document, "video", "surface_highlights");
     config.probeMaterials = FindConfigValue<bool>(document, "video", "probe_materials");
     config.combatLight = FindConfigValue<bool>(document, "video", "combat_light");
     config.contactShadow = FindConfigValue<bool>(document, "video", "contact_shadow");
-    config.rtShadows = FindConfigValue<bool>(document, "video", "rt_shadows");
     config.materialMaps = FindConfigValue<bool>(document, "video", "material_maps");
     config.rtAmbientOcclusion = FindConfigValue<bool>(document, "video", "rt_ambient_occlusion");
     config.dynamicLights = FindConfigValue<bool>(document, "video", "dynamic_lights");
@@ -1838,15 +1832,12 @@ inline bool EnhancementsEnabled() { return Get().enhancementsEnabled.value_or(tr
 inline bool SharpeningEnabled() { return Get().sharpeningEnabled.value_or(true); }
 inline bool AmbientOcclusion() { return Get().ambientOcclusion.value_or(false); }
 inline bool GlobalIllumination() { return Get().globalIllumination.value_or(false); }
-inline bool RayTracedGi() { return Get().rayTracedGi.value_or(false); }
-inline bool RetainCulledGi() { return Get().retainCulledGi.value_or(false); }
 inline bool StrongBounce() { return Get().strongBounce.value_or(false); }
 inline bool ProjectedCaustics() { return Get().projectedCaustics.value_or(false); }
 inline bool SurfaceHighlights() { return Get().surfaceHighlights.value_or(true); }
 inline bool ProbeMaterials() { return Get().probeMaterials.value_or(false); }
 inline bool CombatLight() { return Get().combatLight.value_or(true); }
 inline bool ContactShadow() { return Get().contactShadow.value_or(false); }
-inline bool RtShadows() { return Get().rtShadows.value_or(false); }
 inline bool MaterialMaps() { return Get().materialMaps.value_or(true); }
 inline bool RtAmbientOcclusion() { return Get().rtAmbientOcclusion.value_or(false); }
 inline bool DynamicLights() { return Get().dynamicLights.value_or(true); }

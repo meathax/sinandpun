@@ -10,7 +10,8 @@ param(
     [double]$Lead = 30,
     [double]$AEvery = 7,
     [string]$MenuScript = "0.2:A:@0.113/0.72|2.8::@0.113/0.72|loop",
-    [string]$Script = ""           # explicit SIN_VREMOTE_SCRIPT (overrides the bot)
+    [string]$Script = "",          # explicit SIN_VREMOTE_SCRIPT (overrides the bot)
+    [switch]$Headless              # --headless: no window, offscreen present target
 )
 # Automated QA run: takes the shared lock, runs the game with the input bot, screenshots every $ShotEvery s,
 # stops on exit/crash, releases the lock. Output in build\qa\<Name>\ (out.log, err.log, shots, summary.txt).
@@ -37,8 +38,9 @@ try {
     Get-Process SinQA -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
     foreach ($k in $envs.Keys) { Set-Item -Path "Env:$k" -Value $envs[$k] }
     $logsBefore = @(Get-ChildItem build\native\UserData\Logs -Directory -ErrorAction SilentlyContinue | % Name)
+    $extra = if ($Headless) { @{ ArgumentList = "--headless" } } else { @{} }
     $p = Start-Process -FilePath $exe -WorkingDirectory "$root\build\native" `
-        -RedirectStandardOutput "$dir\out.log" -RedirectStandardError "$dir\err.log" -PassThru
+        -RedirectStandardOutput "$dir\out.log" -RedirectStandardError "$dir\err.log" -PassThru @extra
     $t0 = Get-Date; $nextShot = $ShotEvery; $shots = 0; $ended = "timeout"; $nextGrowth = 0
     $growthFile = "$dir\log_growth.csv"
     "elapsed_s,err_bytes,out_bytes,runtime_bytes" | Set-Content $growthFile -Encoding UTF8

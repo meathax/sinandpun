@@ -62,14 +62,13 @@ static wgpu::BindGroupLayout g_ResampleBindGroupLayout;
 static wgpu::RenderPipeline g_ResamplePipeline, g_BouncePipeline;
 static wgpu::Buffer g_ResampleUniformBuffer;
 static TextureWithSampler g_occlusionFrameBuffer;
-static std::array<TextureWithSampler, 6> g_giTargets;
-static std::array<wgpu::Buffer, 6> g_giUniforms;
-static wgpu::Buffer g_giNodes, g_giTriangles;
+static std::array<TextureWithSampler, 3> g_giTargets;
+static std::array<wgpu::Buffer, 3> g_giUniforms;
 static wgpu::Buffer g_OcclusionUniformBuffer;
 // Replayed passes (interpolation slots and uncapped idle re-renders) are encoded
 // while the next native frame's GI queue writes may be queued but unsubmitted.
 // They use their own uniforms so those writes cannot cross frames.
-static std::array<wgpu::Buffer, 6> g_giReplayUniforms;
+static std::array<wgpu::Buffer, 3> g_giReplayUniforms;
 static wgpu::Buffer g_OcclusionReplayUniformBuffer;
 static TextureWithSampler g_bloomFrameBuffer;
 static wgpu::Buffer g_BloomUniformBuffer;
@@ -155,10 +154,6 @@ struct VertexOutput {
 @group(0) @binding(2) var t: texture_2d<f32>;
 @group(0) @binding(3) var scene_depth: texture_2d<f32>;
 @group(0) @binding(4) var irradiance: texture_2d<f32>;
-struct BvhNode { low: vec3f, escape: u32, high: vec3f, leaf: u32 };
-struct SceneTriangle { a: vec3f, red: f32, b: vec3f, green: f32, c: vec3f, blue: f32 };
-@group(0) @binding(5) var<storage, read> bvh: array<BvhNode>;
-@group(0) @binding(6) var<storage, read> triangles: array<SceneTriangle>;
 
 var<private> pos: array<vec2<f32>, 3> = array<vec2<f32>, 3>(
     vec2(-1.0, 1.0),
@@ -248,90 +243,6 @@ fn receiver_normal(p: vec2i, dim: vec2i, center: vec3f) -> vec3f {
     return n * inverseSqrt(max(dot(n,n),1e-18));
 }
 
-fn triangle_hit(o: vec3f, direction: vec3f, tri: SceneTriangle) -> f32 {
-    let ab = tri.b-tri.a;
-    let ac = tri.c-tri.a;
-    let p = cross(direction,ac);
-    let determinant = dot(ab,p);
-    if (abs(determinant)<1e-7) { return -1.0; }
-    let fromA = o-tri.a;
-    let u = dot(fromA,p)/determinant;
-    let q = cross(fromA,ab);
-    let v = dot(direction,q)/determinant;
-    if (min(u,v)<0.0 || u+v>1.0) { return -1.0; }
-    return dot(ac,q)/determinant;
-}
-
-fn trace_bounce(origin: vec3f, direction: vec3f, reach: f32, dim: vec2i) -> vec4f {
-    let inverse = 1.0/select(direction,vec3f(1e-7),abs(direction)<vec3f(1e-7));
-    var best = reach;
-    var hit = 0xffffffffu;
-    var nodeId = 0u;
-    let end = bvh[0].escape;
-    for (var visited=0u; nodeId<end && visited<96u; visited++) {
-        let node = bvh[nodeId];
-        let lower = (node.low-origin)*inverse;
-        let upper = (node.high-origin)*inverse;
-        let start = min(lower,upper);
-        let stop = max(lower,upper);
-        if (max(0.0,max(start.x,max(start.y,start.z))) > min(best,min(stop.x,min(stop.y,stop.z)))) {
-            nodeId = node.escape;
-        } else {
-            for (var j=0u; j<(node.leaf & 7u); j++) {
-                let id = (node.leaf >> 3u)+j;
-                let t = triangle_hit(origin,direction,triangles[id]);
-                if (t > 0.0001 && t < best) {
-                    best = t;
-                    hit = id;
-                }
-            }
-            nodeId += 1u;
-        }
-    }
-    if (hit == 0xffffffffu) { return vec4f(0); }
-    let tri = triangles[hit];
-    let worldHit = origin+direction*best;
-    // Off-screen or occluded surfaces retain their own material radiance.
-    let normal = normalize(cross(tri.b-tri.a,tri.c-tri.a));
-    let facing = abs(dot(normal,direction));
-    // Scene FX tags object triangles with a negative red channel.
-    var light = vec3f(abs(tri.red),tri.green,tri.blue) * (0.28+0.20*abs(normal.y));
-    let z = -worldHit.z;
-    let ndc = vec2f(worldHit.x,-worldHit.y)*uniforms.projection.xy/max(z,1e-6)+uniforms.screen_center;
-    if (z>0.0 && all(abs(ndc)<vec2f(1))) {
-        let pixel = clamp(vec2i((ndc*0.5+0.5)*vec2f(dim)),vec2i(0),dim-1);
-        if (abs(eye_depth(pixel)-z) < 0.025*z) {
-            let sample = textureLoad(t,pixel,0).rgb;
-            // Bright, rapidly animated GX effects can overlap an opaque hit.
-            // Limit their diffuse energy so a single tap cannot paint a flash.
-            light = min(sample, vec3f(0.68));
-        }
-    }
-    let weight = facing * (1.0-smoothstep(0.04,1.0,best/reach));
-    return vec4f(light*light*weight,weight);
-}
-
-fn gather_rays(p: vec2i, dim: vec2i) -> vec4f {
-    let center = eye_position(p,dim);
-    let normal = receiver_normal(p,dim,center);
-    if (dot(normal,normal)<0.5) { return vec4f(0); }
-    let tangent = normalize(cross(select(vec3f(0,1,0),vec3f(1,0,0),abs(normal.y)>0.90),normal));
-    let bitangent = cross(normal,tangent);
-    // A low-discrepancy rotation spreads directions within the filter footprint.
-    let cell = vec2f(p/4);
-    let angle = 6.2831853*fract(dot(cell,vec2f(0.75487767,0.56984029)));
-    let lateral = cos(angle)*tangent+sin(angle)*bitangent;
-    let across = cross(normal,lateral);
-    let origin = center+normal*max(0.018,-center.z*0.0016);
-    let reach = clamp(-center.z*0.78,5.0,5000.0);
-    // Keep both elevation strata at every receiver. Neighboring cells trace
-    // opposing azimuths so the depth-aware spatial filter combines both sides.
-    let side = select(1.0,-1.0,((p.x/4+p.y/4)&1)!=0);
-    var light = trace_bounce(origin,side*0.8660254*lateral+0.5*normal,reach,dim);
-    light += trace_bounce(origin,-side*0.5*across+0.8660254*normal,reach,dim);
-    return vec4f(sqrt(clamp(light.rgb*0.32,vec3f(0),vec3f(1))),light.a*0.5);
-}
-
 // Each screen-space slice integrates only newly visible solid angle as it moves
 // outward. Samples behind an already encountered horizon contribute no light.
 fn gather_bounce(p: vec2i, dim: vec2i) -> vec4f {
@@ -371,38 +282,6 @@ fn gather_bounce(p: vec2i, dim: vec2i) -> vec4f {
 }
 @fragment
 fn fs_bounce(in: VertexOutput) -> @location(0) vec4<f32> {
-    if (uniforms.sampler_mode == 8u) {
-        let dim = vec2i(textureDimensions(scene_depth));
-        let p = min(vec2i(in.position.xy)*4+2,dim-1);
-        if (textureLoad(scene_depth,p,0).r <= 1e-7) { return vec4f(0); }
-        return gather_rays(p,dim);
-    }
-    if (uniforms.sampler_mode == 10u) {
-        let dim = vec2i(textureDimensions(scene_depth));
-        let reduced = vec2i(textureDimensions(irradiance));
-        let pixel = min(vec2i(in.position.xy)*4+2,dim-1);
-        let raw = textureLoad(scene_depth,pixel,0).r;
-        if (raw <= 1e-7) { return vec4f(0); }
-        let depth = eye_depth(pixel);
-        var sum = vec4f(0);
-        var total = 0.0;
-        // Tap spacing of 2 cells was tuned at 1080 rows (270 quarter rows). Widen it
-        // with resolution so the denoise footprint stays a fixed fraction of the screen.
-        let tap_stride = max(2, i32(round(f32(reduced.y)/135.0)));
-        for (var y=-4;y<=4;y++) { for (var x=-4;x<=4;x++) {
-            let offset = vec2i(x,y);
-            let q = clamp(vec2i(in.position.xy)+tap_stride*offset,vec2i(0),reduced-1);
-            let neighbor = min(q*4+2,dim-1);
-            if (textureLoad(scene_depth,neighbor,0).r <= 1e-7) { continue; }
-            let error = abs(eye_depth(neighbor)-depth)/max(depth,1e-6);
-            let w = exp2(-0.14*f32(x*x+y*y)) / (1.0+1700.0*error*error);
-            let tap = textureLoad(irradiance,q,0);
-            sum += w*vec4f(tap.rgb*tap.rgb,tap.a);
-            total += w;
-        }}
-        let blurred = sum/max(total,0.00001);
-        return vec4f(sqrt(blurred.rgb),blurred.a);
-    }
     if (uniforms.sampler_mode == 7u) {
         // Filter a broad emitter footprint so recognizable silhouettes cannot be
         // projected across the frame as indirect light. Alpha stores log eye depth.
@@ -424,13 +303,12 @@ fn fs_bounce(in: VertexOutput) -> @location(0) vec4<f32> {
         if (textureLoad(scene_depth,p,0).r <= 1e-7) { return vec4f(0.0); }
         return gather_bounce(p,dim);
     }
-    if (uniforms.sampler_mode == 6u || uniforms.sampler_mode == 9u) {
+    if (uniforms.sampler_mode == 6u) {
         let p = vec2i(in.position.xy);
         let base = sample_by_pixel(p);
         let dim = vec2i(textureDimensions(scene_depth));
         if (textureLoad(scene_depth,p,0).r <= 1e-7) { return base; }
-        let rt = uniforms.sampler_mode == 9u;
-        let stride = select(2,4,rt);
+        let stride = 2;
         let grid = (vec2f(p)-f32(stride/2))/f32(stride);
         let nearest = vec2i(floor(grid+0.5));
         let z = eye_depth(p);
@@ -466,9 +344,11 @@ fn fs_bounce(in: VertexOutput) -> @location(0) vec4<f32> {
         let indirectLuma = dot(indirect,luma);
         let g = strength * indirectLuma / (0.20+indirectLuma);
         let g0 = strength * 0.06 / 0.26;
-        let fill = 0.45*g/(1.0+g) - 0.45*g0/(1.0+g0);
-        // RT alpha is near-hit coverage; screen alpha is the horizon angle.
-        let contact = select(smoothstep(0.04,0.40,occlusion),smoothstep(0.30,0.85,occlusion),rt);
+        // Never negative: little bounce means open space (a plain under the sky), not an enclosed corner,
+        // and must leave the authored colour alone. Only measured contact occlusion below may darken.
+        let fill = max(0.45*g/(1.0+g) - 0.45*g0/(1.0+g0), 0.0);
+        // Alpha is the horizon angle.
+        let contact = smoothstep(0.04,0.40,occlusion);
         let delta = clamp(1.6*fill - (0.08+0.025*strength)*contact, -0.24, 0.30);
         // Bounce colour bleeds only through the added light, and only as a
         // hue-normalised tint so it cannot desaturate or recolour the scene.
@@ -1041,9 +921,6 @@ void create_resample_pipeline() {
   indirect.binding = 4;
   indirect.texture.sampleType = wgpu::TextureSampleType::Float;
   resampleEntries.push_back(indirect);
-  for (unsigned binding : {5u, 6u})
-    resampleEntries.push_back({.binding=binding, .visibility=wgpu::ShaderStage::Fragment,
-                              .buffer={.type=wgpu::BufferBindingType::ReadOnlyStorage}});
   const wgpu::BindGroupLayoutDescriptor bindGroupLayoutDescriptor{
       .entryCount = resampleEntries.size(), .entries = resampleEntries.data(),
   };
@@ -1091,15 +968,7 @@ void create_resample_pipeline() {
   for (auto& buffer : g_giUniforms) buffer = g_device.CreateBuffer(&uniformBufferDescriptor);
   for (auto& buffer : g_giReplayUniforms) buffer = g_device.CreateBuffer(&uniformBufferDescriptor);
   g_OcclusionReplayUniformBuffer = g_device.CreateBuffer(&uniformBufferDescriptor);
-  const auto storage = wgpu::BufferUsage::CopyDst | wgpu::BufferUsage::Storage;
-  const wgpu::BufferDescriptor nodeBuffer{.usage=storage, .size=sizeof(rtgi::Node)*rtgi::TriangleLimit};
-  g_giNodes = g_device.CreateBuffer(&nodeBuffer);
-  const wgpu::BufferDescriptor triangleBuffer{.usage=storage, .size=sizeof(rtgi::Triangle)*rtgi::TriangleLimit};
-  g_giTriangles = g_device.CreateBuffer(&triangleBuffer);
 }
-
-wgpu::Buffer gi_node_buffer() noexcept { return g_giNodes; }
-wgpu::Buffer gi_triangle_buffer() noexcept { return g_giTriangles; }
 
 wgpu::BindGroup create_copy_bind_group(const TextureWithSampler& source) {
   const std::array bindGroupEntries{
@@ -1120,18 +989,15 @@ wgpu::BindGroup create_copy_bind_group(const TextureWithSampler& source) {
   return gfx::get_bind_group(bindGroupDescriptor);
 }
 
-bool gi_irradiance_ready(bool rayTraced) noexcept {
-  return rayTraced ? static_cast<bool>(g_giTargets[5].view) : static_cast<bool>(g_giTargets[0].view);
+bool gi_irradiance_ready() noexcept {
+  return static_cast<bool>(g_giTargets[0].view);
 }
 
 const TextureWithSampler& resample_present_source(const wgpu::CommandEncoder& encoder, const Viewport& viewport,
                                                   const TextureWithSampler& source, AuroraSampler sampler, bool bloom, const wgpu::TextureView& depth, BouncePass bounce, std::array<float, 4> projection,
-                                                  std::span<const rtgi::Triangle> triangles, std::span<const rtgi::Node> nodes,
-                                                  std::array<float, 2> screenCenter, bool independentGeometry,
                                                   bool replay) {
   const auto giPass = static_cast<unsigned>(bounce);
-  AURORA_ASSERT(!replay || (bounce != BouncePass::RayGather && bounce != BouncePass::RayFilter &&
-                            bounce != BouncePass::Gather && bounce != BouncePass::Radiance),
+  AURORA_ASSERT(!replay || (bounce != BouncePass::Gather && bounce != BouncePass::Radiance),
                 "Replays composite existing irradiance and must not rewrite GI inputs");
   auto& target = giPass ? g_giTargets[giPass-1] : depth ? g_occlusionFrameBuffer : bloom ? g_bloomFrameBuffer : g_resampledFrameBuffer;
   auto& buffer = giPass ? (replay ? g_giReplayUniforms : g_giUniforms)[giPass-1]
@@ -1152,9 +1018,8 @@ const TextureWithSampler& resample_present_source(const wgpu::CommandEncoder& en
       .samplerMode = giPass ? 4u+giPass : depth ? 4u : bloom ? 3u : integer ? 2u : sampler_mode(sampler),
       .frameWidth = static_cast<float>(width),
       .frameHeight = static_cast<float>(height),
-      .bounceGain = (bounce == BouncePass::Composite || bounce == BouncePass::RayComposite) && aurora_strong_bounce_enabled() ? 3.2f : 1.25f,
+      .bounceGain = bounce == BouncePass::Composite && aurora_strong_bounce_enabled() ? 3.2f : 1.25f,
       .projection = projection,
-      .screenCenter = screenCenter,
   };
   AURORA_ASSERT(gfx::render_worker::is_worker_thread(), "Present resample queue write must run on the render worker");
   {
@@ -1165,20 +1030,6 @@ const TextureWithSampler& resample_present_source(const wgpu::CommandEncoder& en
       last = ResampleUniformCacheEntry{buffer.Get(), epoch, uniform};
     }
   }
-  auto nodeBuffer = g_giNodes;
-  auto triangleBuffer = g_giTriangles;
-  if (bounce == BouncePass::RayGather) {
-    if (independentGeometry) {
-      const auto usage = wgpu::BufferUsage::CopyDst | wgpu::BufferUsage::Storage;
-      const wgpu::BufferDescriptor nodeDesc{.usage=usage, .size=nodes.size_bytes()};
-      const wgpu::BufferDescriptor triangleDesc{.usage=usage, .size=triangles.size_bytes()};
-      nodeBuffer = g_device.CreateBuffer(&nodeDesc);
-      triangleBuffer = g_device.CreateBuffer(&triangleDesc);
-    }
-    g_queue.WriteBuffer(nodeBuffer, 0, nodes.data(), nodes.size_bytes());
-    g_queue.WriteBuffer(triangleBuffer, 0, triangles.data(), triangles.size_bytes());
-  }
-
   const std::array bindGroupEntries{
       wgpu::BindGroupEntry{
           .binding = 0,
@@ -1194,11 +1045,7 @@ const TextureWithSampler& resample_present_source(const wgpu::CommandEncoder& en
           .textureView = source.view,
       },
       wgpu::BindGroupEntry{.binding = 3, .textureView = depth ? depth : source.view},
-      wgpu::BindGroupEntry{.binding = 4, .textureView = bounce == BouncePass::RayComposite ? g_giTargets[5].view :
-                         bounce == BouncePass::RayFilter ? g_giTargets[3].view :
-                         giPass == 2 ? g_giTargets[0].view : giPass == 1 ? g_giTargets[2].view : source.view},
-      wgpu::BindGroupEntry{.binding=5, .buffer=nodeBuffer},
-      wgpu::BindGroupEntry{.binding=6, .buffer=triangleBuffer},
+      wgpu::BindGroupEntry{.binding = 4, .textureView = giPass == 2 ? g_giTargets[0].view : giPass == 1 ? g_giTargets[2].view : source.view},
   };
   const wgpu::BindGroupDescriptor bindGroupDescriptor{
       .layout = g_ResampleBindGroupLayout,
@@ -1218,7 +1065,7 @@ const TextureWithSampler& resample_present_source(const wgpu::CommandEncoder& en
       .label = "Present resample render pass",
       .colorAttachmentCount = attachments.size(),
       .colorAttachments = attachments.data(),
-      .timestampWrites = gpu_prof::pass_writes(bounce == BouncePass::RayFilter ? "RTGI filter" : bounce == BouncePass::RayGather ? "RTGI trace" : bounce == BouncePass::RayComposite ? "RTGI composite" : giPass == 3 ? "GI radiance" : giPass == 1 ? "GI gather" : giPass == 2 ? "GI composite" : depth ? "Ambient occlusion" : bloom ? "Enhanced bloom" : "Present resample"),
+      .timestampWrites = gpu_prof::pass_writes(giPass == 3 ? "GI radiance" : giPass == 1 ? "GI gather" : giPass == 2 ? "GI composite" : depth ? "Ambient occlusion" : bloom ? "Enhanced bloom" : "Present resample"),
   };
   const auto pass = encoder.BeginRenderPass(&renderPassDescriptor);
   pass.SetPipeline(giPass ? g_BouncePipeline : g_ResamplePipeline);
@@ -1675,8 +1522,6 @@ void shutdown() {
   g_giUniforms = {};
   g_giReplayUniforms = {};
   g_OcclusionReplayUniformBuffer = {};
-  g_giNodes = {};
-  g_giTriangles = {};
   g_occlusionFrameBuffer = {};
   g_OcclusionUniformBuffer = {};
   g_bloomFrameBuffer = {};

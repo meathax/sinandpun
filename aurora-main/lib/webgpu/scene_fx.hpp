@@ -1,7 +1,7 @@
 #pragma once
 // Scene lighting effects applied to the lit main-world image right after GI: ray-traced sun shadows,
 // ray-traced ambient occlusion, dynamic emissive (projectile/explosion) lights and froxel volumetric
-// lighting. All work in the GX view space of the main 3D pass and reuse the RTGI triangle BVH.
+// lighting. All work in the GX view space of the main 3D pass and reuse the scene triangle BVH.
 #include "rtgi.hpp"
 #include "wgpu.hpp"
 #include <array>
@@ -39,22 +39,21 @@ struct Frame {
 };
 
 // Feature switches (set from the runtime settings).
-bool shadows_enabled() noexcept;
 bool ambient_occlusion_enabled() noexcept;
 bool lights_enabled() noexcept;
 bool volumetrics_enabled() noexcept;
-// Any effect that traces the scene BVH (needs triangle recording even without RTGI).
+// Any effect that traces the scene BVH (needs triangle recording).
 bool needs_geometry() noexcept;
 // Any effect at all (needs the main-pass depth snapshot).
 bool any_enabled() noexcept;
 
 // Applies the enabled effects to `lit` (the main pass colour after GI). `depth` is the R32F raw depth
-// snapshot of the same pass. When the BVH was not uploaded by RTGI this frame, `triangles`/`nodes` are
+// snapshot of the same pass. `triangles`/`nodes` are
 // uploaded here. Replays (interpolated / idle re-renders) reuse the last native trace and froxel volume.
 const TextureWithSampler& apply(const wgpu::CommandEncoder& encoder, const TextureWithSampler& lit,
                                 const wgpu::TextureView& depth, std::array<float, 4> projection,
                                 std::array<float, 2> screenCenter, std::span<const rtgi::Triangle> triangles,
-                                std::span<const rtgi::Node> nodes, bool bvhUploaded, const Frame& frame, bool replay);
+                                std::span<const rtgi::Node> nodes, const Frame& frame, bool replay);
 
 void shutdown() noexcept;
 } // namespace aurora::webgpu::scene_fx
