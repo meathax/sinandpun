@@ -697,6 +697,19 @@ void show_window() {
   }
 }
 
+#if defined(_WIN32)
+// Steam sets these for Steam games and non-Steam shortcuts alike (Big Picture included).
+static bool launched_by_steam() {
+  for (const char* name : {"SteamGameId", "SteamAppId", "SteamClientLaunch", "SteamOverlayGameId"}) {
+    const char* value = SDL_getenv(name);
+    if (value != nullptr && *value != ' ') {
+      return true;
+    }
+  }
+  return false;
+}
+#endif
+
 bool initialize() {
   /* We don't want to initialize anything input related here, otherwise the add events will get lost to the void */
   TRY(SDL_SetHint(SDL_HINT_ORIENTATIONS, "LandscapeLeft LandscapeRight"), "Error setting {}: {}", SDL_HINT_ORIENTATIONS,
@@ -716,12 +729,19 @@ bool initialize() {
 #if defined(_WIN32)
   // Explicitly enable DirectInput, XInput, and RawInput joystick backends so
   // flight sticks, HOTAS throttles, pedals, and XInput sticks are always enumerated.
+  // Under Steam (Steam game or non-Steam shortcut) Steam Input hides the physical pads
+  // and serves its virtual pad through hooked XInput. The RawInput joystick driver reads
+  // HID directly and bypasses that, so controllers vanish in game; keep SDL's default there.
   TRY_WARN(SDL_SetHint(SDL_HINT_JOYSTICK_DIRECTINPUT, "1"), "Error setting {}: {}", SDL_HINT_JOYSTICK_DIRECTINPUT,
            SDL_GetError());
   TRY_WARN(SDL_SetHint(SDL_HINT_XINPUT_ENABLED, "1"), "Error setting {}: {}", SDL_HINT_XINPUT_ENABLED,
            SDL_GetError());
-  TRY_WARN(SDL_SetHint(SDL_HINT_JOYSTICK_RAWINPUT, "1"), "Error setting {}: {}", SDL_HINT_JOYSTICK_RAWINPUT,
-           SDL_GetError());
+  if (!launched_by_steam()) {
+    TRY_WARN(SDL_SetHint(SDL_HINT_JOYSTICK_RAWINPUT, "1"), "Error setting {}: {}", SDL_HINT_JOYSTICK_RAWINPUT,
+             SDL_GetError());
+  } else {
+    Log.info("Launched by Steam: leaving the RawInput joystick driver off so Steam Input works");
+  }
 #endif
   // Treat touch and mouse as separate input sources
   TRY(SDL_SetHint(SDL_HINT_TOUCH_MOUSE_EVENTS, "0"), "Error setting {}: {}", SDL_HINT_TOUCH_MOUSE_EVENTS,
