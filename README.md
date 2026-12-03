@@ -1,57 +1,43 @@
 # Sin & Punishment: Star Successor Recompiled
 
-A native PC port of Treasure's Wii rail shooter. Run the original campaign with mouse, dual-stick, or gyro aiming, and choose how the game renders on your display.
+> Visit [my Patreon](https://www.patreon.com/cw/Meathax) for development updates and previews of what's coming next! Your support keeps these ports coming!
 
-**Windows x64 · Native PowerPC recompilation · In testing · [GPL-3.0](LICENSE)**
+[![Get it on RecompLauncher](docs/screenshots/recomplauncher-badge.svg)](https://recomplauncher.com/)
 
-[Getting started](#getting-started) · [Features](#key-features) · [HD textures](#hd-world-textures) · [Enhanced local co-op](#enhanced-local-co-op) · [Controls](#controls) · [Project status](#project-status) · [Building from source](#building-from-source)
+A native PC port of Treasure's Wii rail shooter: run the original campaign with mouse, dual-stick or gyro aiming, enhanced two-player local co-op, a 4K HUD, HD world textures, DLSS/FSR upscaling and optional lighting enhancements.
 
-<p align="center">
-  <img src="docs/screenshots/coop-city.jpg" alt="Enhanced co-op: Isa and Kachi fighting together in the city" width="900">
-</p>
-
-| Two players, one screen | Co-op under the sea |
+| | |
 | --- | --- |
-| ![Enhanced co-op in the underwater stage](docs/screenshots/coop-underwater.jpg) | ![Enhanced co-op in the cave](docs/screenshots/coop-cave.jpg) |
-| **City firefight** | **Boss fight** |
-| ![City firefight in 4K](docs/screenshots/city-firefight.jpg) | ![Boss encounter](docs/screenshots/boss-encounter.jpg) |
-| **Underwater assault** | **Sunset battle** |
-| ![Underwater stage in 4K](docs/screenshots/underwater.jpg) | ![Sunset battle in 4K](docs/screenshots/sunset-battle.jpg) |
-
-### Key features
-
-- **Native PC port:** statically recompiled from the Wii game, original 60 Hz gameplay intact.
-- **Real two-player co-op:** Player 2 controls Isa or Kachi fully on screen, with a shared 150 HP pool.
-- **Modern aiming:** mouse, dual-stick or gyro, fully remappable.
-- **4K everything:** any internal resolution, FSR, DLSS/DLAA, MSAA, frame generation and VRR.
-- **HD remaster packs:** 292 remastered world and character textures plus a rebuilt 4K HUD, on by default.
-- **Lighting upgrades:** ray-traced bounce light, sun shadows and ambient occlusion, light from every shot and explosion, volumetric light shafts, HD material relief and HD skies.
-- **Any Wii disc format:** ISO, NKit, RVZ, WIA, WBFS, CHD, CISO, GCZ, WDF or an extracted folder, with automatic key search.
-- **RecompLauncher ready:** one-click setup and settings through [RecompLauncher](https://recomplauncher.com/).
+| ![Enhanced co-op: Isa and Kachi fighting together in the city](docs/screenshots/coop-city.jpg) | ![Enhanced co-op in the underwater stage](docs/screenshots/coop-underwater.jpg) |
+| ![Enhanced co-op in the cave](docs/screenshots/coop-cave.jpg) | ![City firefight](docs/screenshots/city-firefight.jpg) |
+| ![Boss encounter](docs/screenshots/boss-encounter.jpg) | ![Sunset battle](docs/screenshots/sunset-battle.jpg) |
+| ![Underwater stage](docs/screenshots/underwater.jpg) | ![Title screen](docs/screenshots/title.png) |
+| ![In-game graphics and upscaling options](docs/screenshots/settings.png) | ![Gameplay](docs/screenshots/gameplay.png) |
 
 > [!IMPORTANT]
-> Bring your own Wii copy of **Sin & Punishment: Star Successor** (North America, `R2VE01`). It includes both the English and Japanese voice tracks. The project does not supply the game disc, extracted game files, or disc keys.
+> Bring your own Wii copy of **Sin & Punishment: Star Successor** (North America, `R2VE01`). It includes both the English and Japanese voice tracks. No game data is included with this release — no disc image, extracted game files or disc keys — so you must provide your own legally obtained copy.
 
-## Feature details
+## Key features
 
-- **Modern aiming.** Use a mouse or right stick to aim while moving with the left stick or WASD. Controllers with a supported motion sensor can use [calibrated gyro aiming](https://github.com/meathax/sinandpun/blob/b67b4cd944c43d2ffefa3d73cbbf686a36e4d1a9/docs/GYRO-AIMING.md).
-- **Remappable controls.** Configure gamepad and keyboard/mouse bindings in-game. The port supports Wii Remote + Nunchuk and Classic Controller input schemes.
-- **High-resolution rendering.** Render at window size or choose an internal resolution multiplier. The Windows release includes AMD temporal FSR, FSR 1 spatial upscaling, NVIDIA DLSS and DLAA on RTX systems, and 4× MSAA. See the [FSR notes](https://github.com/meathax/sinandpun/blob/b67b4cd944c43d2ffefa3d73cbbf686a36e4d1a9/docs/FSR-NOTES.md) and [DLSS notes](https://github.com/meathax/sinandpun/blob/b67b4cd944c43d2ffefa3d73cbbf686a36e4d1a9/docs/DLSS-NOTES.md).
-- **Readable HUD.** Eligible Wii HUD and text draws are rendered over the upscaled scene at output resolution using the original textures and blending. Integer presentation can keep display pixels evenly sized when the source fits the selected aspect ratio.
-- **4K HUD and text.** A rebuilt high-resolution HUD pack ships with the game: reticles, score and health digits, labels, subtitles, menus, the title logo and 4× button prompts. Toggle it in **Options → Graphics → HD HUD and text** (on by default).
-- **HD world and character textures.** 292 remastered environment, object and character textures (up to 4× the original resolution) ship with the game. Toggle them in **Options → Graphics → HD world and character textures** (on by default). See [HD world textures](#hd-world-textures).
-- **Flexible frame pacing.** Choose original 60 Hz, match-display, or interpolated presentation. Variable refresh rate is available on compatible displays.
-- **In-game settings.** Open the game's **Options** from the title or pause menu. Display changes offer a Keep/Revert prompt.
+- **Enhanced local co-op** - Player 2 plays the other character with independent movement, aiming, shooting, slashing and evading, sharing one health bar with 50% more HP. See [Enhanced local co-op](#enhanced-local-co-op).
+- **Modern aiming** - Use a mouse or right stick to aim while moving with the left stick or WASD. Controllers with a supported motion sensor can use [calibrated gyro aiming](https://github.com/meathax/sinandpun/blob/b67b4cd944c43d2ffefa3d73cbbf686a36e4d1a9/docs/GYRO-AIMING.md).
+- **Remappable controls** - Configure gamepad and keyboard/mouse bindings in-game. The port supports Wii Remote + Nunchuk and Classic Controller input schemes.
+- **High-resolution rendering** - Render at window size or choose an internal resolution multiplier. The Windows release includes AMD temporal FSR, FSR 1 spatial upscaling, NVIDIA DLSS and DLAA on RTX systems, and 4× MSAA. See the [FSR notes](https://github.com/meathax/sinandpun/blob/b67b4cd944c43d2ffefa3d73cbbf686a36e4d1a9/docs/FSR-NOTES.md) and [DLSS notes](https://github.com/meathax/sinandpun/blob/b67b4cd944c43d2ffefa3d73cbbf686a36e4d1a9/docs/DLSS-NOTES.md).
+- **Readable HUD** - Eligible Wii HUD and text draws are rendered over the upscaled scene at output resolution using the original textures and blending. Integer presentation can keep display pixels evenly sized when the source fits the selected aspect ratio.
+- **4K HUD and text** - A rebuilt high-resolution HUD pack ships with the game: reticles, score and health digits, labels, subtitles, menus, the title logo and 4× button prompts. Toggle it in **Options → Graphics → HD HUD and text** (on by default).
+- **HD world and character textures** - 292 remastered environment, object and character textures (up to 4× the original resolution) ship with the game. Toggle them in **Options → Graphics → HD world and character textures** (on by default). See [HD world textures](#hd-world-textures).
+- **Flexible frame pacing** - Choose original 60 Hz, match-display, or interpolated presentation. Variable refresh rate is available on compatible displays.
+- **In-game settings** - Open the game's **Options** from the title or pause menu. Display changes offer a Keep/Revert prompt.
 
 ## Enhancements
 
 Open **Options → Enhancements** to choose the effects you want.
 
-- **Bounce lighting.** Screen-space global illumination lets nearby surfaces pick up each other's color.
-- **Materials and combat lighting.** Glossy armor catches reflections, shot impacts and explosions briefly light nearby surfaces, and contact shadows ground characters in the scene.
-- **Stage atmosphere.** Moving patterns of light play across underwater surfaces in Stage 2. Distance haze gives the scenery in Stage 5 more depth.
-- **Retro and cinematic screen styles.** CRT Royale adds beam scanlines, an aperture-grille mask, phosphor halation and edge chromatic aberration with no screen curvature or vignette by default. Optional curvature and vignette toggles can be turned on. Cinematic adds radial god rays, drifting underwater/dust particles, anamorphic bloom, film grain and a per-stage colour grade. Both are one final-image pass with a strength slider, and the enhancement presets enable CRT at High and both styles at Ultra.
-- **High-refresh presentation.** On supported NVIDIA hardware, D3D12 frame generation adds intermediate frames for smoother motion, with Reflex to manage latency.
+- **Bounce lighting** - Screen-space global illumination lets nearby surfaces pick up each other's color.
+- **Materials and combat lighting** - Glossy armor catches reflections, shot impacts and explosions briefly light nearby surfaces, and contact shadows ground characters in the scene.
+- **Stage atmosphere** - Moving patterns of light play across underwater surfaces in Stage 2. Distance haze gives the scenery in Stage 5 more depth.
+- **Retro and cinematic screen styles** - CRT Royale adds beam scanlines, an aperture-grille mask, phosphor halation and edge chromatic aberration with no screen curvature or vignette by default. Optional curvature and vignette toggles can be turned on. Cinematic adds radial god rays, drifting underwater/dust particles, anamorphic bloom, film grain and a per-stage colour grade. Both are one final-image pass with a strength slider, and the enhancement presets enable CRT at High and both styles at Ultra.
+- **High-refresh presentation** - On supported NVIDIA hardware, D3D12 frame generation adds intermediate frames for smoother motion, with Reflex to manage latency.
 
 ## 4K HUD
 
@@ -86,22 +72,6 @@ The pack is on by default. Turn it off in **Options → Graphics → HD world an
 
 ![Texture close-up comparisons](docs/screenshots/hd-world-closeups.jpg)
 
-## Getting started
-
-Windows 10 or 11 (64-bit) and a Direct3D 12 or Vulkan-capable GPU are required for the Windows build. See the separate [Linux](https://github.com/meathax/sinandpun/blob/b67b4cd944c43d2ffefa3d73cbbf686a36e4d1a9/docs/LINUX.md) and [macOS](https://github.com/meathax/sinandpun/blob/b67b4cd944c43d2ffefa3d73cbbf686a36e4d1a9/docs/MACOS.md) notes for build and validation status.
-
-1. See [GitHub Releases](https://github.com/meathax/sinandpun/releases) for published builds, or [build it from source](#building-from-source).
-2. Extract the entire Windows ZIP. Run `sinandpun.exe`.
-3. Setup finds the game automatically when it sits next to the executable or in a `rom`/`roms` folder. Otherwise choose **Select disc image** for an R2VE01 ISO (including NKit), WBFS, RVZ, WIA, CHD, CISO, GCZ, WDF or CUE/BIN. Setup asks for a key only when the game partition needs one and none nearby unlocks it. For an extracted game, choose **Select extracted folder** and select the parent folder containing both `sys/` and `files/`. Keep that folder in place after setup. It needs no key.
-
-Keys are found by content and verified against the disc: a 16-byte key, BootMii `keys.bin`, `otp.bin`, any text containing the key, small dumps, 7z/zip/rar archives of those, or an RVZ of the same disc. Labels and file names do not matter. When nothing matches, setup explains what each file was and why it did not help. WAD channel packages do not supply this game's disc contents.
-
-The importer prepares the stage modules on first setup and leaves the key out of the game data folder. See [Wii setup](https://github.com/meathax/sinandpun/blob/b67b4cd944c43d2ffefa3d73cbbf686a36e4d1a9/docs/WII-SETUP.md) for supported inputs and command-line examples.
-
-### RecompLauncher
-
-The repository includes a [RecompLauncher manifest](recomplauncher.json). For launcher-managed disc-image import, set `SIN_WII_KEY_FILE` to your key file path before opening [RecompLauncher](https://recomplauncher.com/). The [launcher integration notes](https://github.com/meathax/sinandpun/blob/b67b4cd944c43d2ffefa3d73cbbf686a36e4d1a9/docs/RECOMPLAUNCHER-AUDIT.md) explain packaging and validation.
-
 ## Enhanced local co-op
 
 In **Enhanced** mode, Player 1 picks Isa or Kachi as usual. Player 2 gets the other character and can move, aim, shoot, slash, and evade independently. The partner flies in when control becomes available and flies out for scripted sequences. **Original** mode keeps the Wii's assist-fire controls for Player 2.
@@ -126,11 +96,23 @@ Both characters draw from **one health bar with 50% more base HP**. Standard cha
 
 See [Modern controls](https://github.com/meathax/sinandpun/blob/b67b4cd944c43d2ffefa3d73cbbf686a36e4d1a9/docs/MODERN-CONTROLS.md) for the full layout, precision aim, recentering, and rebinding.
 
-## Screenshots
+## Play
 
-| Title screen | In-game graphics settings |
-| --- | --- |
-| ![Title screen](docs/screenshots/title.png) | ![Graphics and upscaling options](docs/screenshots/settings.png) |
+Get it from **[RecompLauncher](https://recomplauncher.com)** or [GitHub Releases](https://github.com/meathax/sinandpun/releases).
+
+Launcher catalogs and release pages can take time to sync, so check that you have the latest version — if a new release does not appear yet, refresh the launcher or check back shortly.
+
+Windows 10 or 11 (64-bit) and a Direct3D 12 or Vulkan-capable GPU are required for the Windows build. See the separate [Linux](https://github.com/meathax/sinandpun/blob/b67b4cd944c43d2ffefa3d73cbbf686a36e4d1a9/docs/LINUX.md) and [macOS](https://github.com/meathax/sinandpun/blob/b67b4cd944c43d2ffefa3d73cbbf686a36e4d1a9/docs/MACOS.md) notes for build and validation status.
+
+1. See [GitHub Releases](https://github.com/meathax/sinandpun/releases) for published builds, or [build it from source](#build-from-source).
+2. Extract the entire Windows ZIP. Run `sinandpun.exe`.
+3. Setup finds the game automatically when it sits next to the executable or in a `rom`/`roms` folder. Otherwise choose **Select disc image** for an R2VE01 ISO (including NKit), WBFS, RVZ, WIA, CHD, CISO, GCZ, WDF or CUE/BIN. Setup asks for a key only when the game partition needs one and none nearby unlocks it. For an extracted game, choose **Select extracted folder** and select the parent folder containing both `sys/` and `files/`. Keep that folder in place after setup. It needs no key.
+
+Keys are found by content and verified against the disc: a 16-byte key, BootMii `keys.bin`, `otp.bin`, any text containing the key, small dumps, 7z/zip/rar archives of those, or an RVZ of the same disc. Labels and file names do not matter. When nothing matches, setup explains what each file was and why it did not help. WAD channel packages do not supply this game's disc contents.
+
+The importer prepares the stage modules on first setup and leaves the key out of the game data folder. See [Wii setup](https://github.com/meathax/sinandpun/blob/b67b4cd944c43d2ffefa3d73cbbf686a36e4d1a9/docs/WII-SETUP.md) for supported inputs and command-line examples.
+
+**RecompLauncher:** The repository includes a [RecompLauncher manifest](recomplauncher.json). For launcher-managed disc-image import, set `SIN_WII_KEY_FILE` to your key file path before opening [RecompLauncher](https://recomplauncher.com/). The [launcher integration notes](https://github.com/meathax/sinandpun/blob/b67b4cd944c43d2ffefa3d73cbbf686a36e4d1a9/docs/RECOMPLAUNCHER-AUDIT.md) explain packaging and validation.
 
 ## Project status
 
@@ -138,7 +120,7 @@ All eight stages have rendered in Windows testing at **1080p, 1440p, and 4K** wi
 
 See the [status notes](https://github.com/meathax/sinandpun/blob/b67b4cd944c43d2ffefa3d73cbbf686a36e4d1a9/docs/STATUS.md), [remaining work](https://github.com/meathax/sinandpun/blob/b67b4cd944c43d2ffefa3d73cbbf686a36e4d1a9/docs/REMAINING.md), and [completion plan](https://github.com/meathax/sinandpun/blob/b67b4cd944c43d2ffefa3d73cbbf686a36e4d1a9/docs/COMPLETION-PLAN.md). When reporting an issue, include your build or commit, GPU and graphics backend, stage, resolution, and upscaler settings.
 
-## Building from source
+## Build from source
 
 The original Wii PowerPC code is translated to C++ ahead of time. The host runtime provides GX graphics, audio, input, DVD access, and NAND storage. You need your own extracted `R2VE01` copy, .NET 8 SDK, CMake, Ninja, and a supported 64-bit Clang/LLVM toolchain.
 
