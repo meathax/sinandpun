@@ -88,7 +88,6 @@ wgpu::BindGroupLayout sTextureBindGroupLayout;
 wgpu::PipelineLayout sPipelineLayout;
 
 std::atomic<int> sPendingViewportPolicy{-1};
-std::atomic<float> sPendingProjectionAspectScale{-1.f};
 
 template <typename T>
 T round_away_from_zero(float value) noexcept {
@@ -299,73 +298,13 @@ void set_viewport_policy(AuroraViewportPolicy policy) noexcept {
   sPendingViewportPolicy.store(policy, std::memory_order_release);
 }
 
-void set_projection_aspect_scale(float scale) noexcept {
-  const float normalized = (std::isfinite(scale) && scale > 0.f) ? scale : 1.f;
-  sPendingProjectionAspectScale.store(normalized, std::memory_order_release);
-}
-
-Mat4x4<float> effective_projection(OrthoAdjust orthoAdjust, float orthoCenterX) noexcept {
-  auto proj = g_gxState.proj;
-  const float scale = g_gxState.projectionAspectScale;
-  if (!(scale > 1.0001f) || gfx::is_offscreen()) {
-    return proj;
-  }
-  const auto [logicalFbWidth, logicalFbHeight] = vi::configured_fb_size();
-  if (logicalFbWidth == 0 || logicalFbHeight == 0) {
-    return proj;
-  }
-  const bool fullscreenViewport = g_gxState.logicalViewport.width > 0.5f * static_cast<float>(logicalFbWidth) &&
-                                  g_gxState.logicalViewport.height > 0.5f * static_cast<float>(logicalFbHeight);
-  if (!fullscreenViewport) {
-    return proj;
-  }
-  if (g_gxState.projType == GX_PERSPECTIVE) {
-    // If the guest camera (Ng::Cam) already built this projection for an ultrawide aspect
-    // (>= 2.05, e.g. 21:9 or 32:9), do not double-scale it. Only widen perspectives still
-    // at a standard 4:3 / 16:9 aspect.
-    const float m00 = std::abs(proj.m0[0]);
-    const float m11 = std::abs(proj.m1[1]);
-    if (m00 > 1e-5f && m11 > 1e-5f) {
-      const float projAspect = m11 / m00;
-      if (projAspect < 2.05f) {
-        proj.m0[0] /= scale;
-      }
-    }
-  } else if (orthoAdjust != OrthoAdjust::FullScreen) {
-    const float edgeShift = 1.f - (1.f / scale);
-    proj.m0[0] /= scale;
-    proj.m0[3] /= scale;
-    if (orthoAdjust == OrthoAdjust::ShiftLeft) {
-      proj.m0[3] -= edgeShift;
-    } else if (orthoAdjust == OrthoAdjust::ShiftRight) {
-      proj.m0[3] += edgeShift;
-    } else if (orthoAdjust == OrthoAdjust::PreserveCenter) {
-      proj.m0[3] += orthoCenterX * edgeShift;
-    }
-  }
-  return proj;
-}
-
 void update() noexcept {
   if (const int pending = sPendingViewportPolicy.exchange(-1, std::memory_order_acq_rel); pending != -1) {
     const auto policy = static_cast<AuroraViewportPolicy>(pending);
     g_gxState.viewportPolicy = policy;
     window::set_frame_buffer_aspect_fit(policy == AURORA_VIEWPORT_FIT);
-    float forcedAspect = 0.f;
-    if (policy == AURORA_VIEWPORT_16_9) {
-      forcedAspect = 16.f / 9.f;
-    } else if (policy == AURORA_VIEWPORT_21_9) {
-      forcedAspect = 21.f / 9.f;
-    } else if (policy == AURORA_VIEWPORT_32_9) {
-      forcedAspect = 32.f / 9.f;
-    }
-    window::set_forced_aspect_ratio(forcedAspect);
+    window::set_force_aspect_16_9(policy == AURORA_VIEWPORT_16_9);
     window::set_present_surface_fill(policy == AURORA_VIEWPORT_STRETCH);
-  }
-  if (const float pendingScale = sPendingProjectionAspectScale.exchange(-1.f, std::memory_order_acq_rel);
-      pendingScale > 0.f && pendingScale != g_gxState.projectionAspectScale) {
-    g_gxState.projectionAspectScale = pendingScale;
-    g_gxState.dirty |= DirtyUniform;
   }
 }
 

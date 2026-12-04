@@ -4,7 +4,6 @@
 #include "audio_backend.h"
 #include "gx_worker.h"
 #include "input_bindings.h"
-#include "runtime_config.h"
 #include "steam_input_layout.h"
 #include "wiimote_host.h"
 #include "wiimote/trailer_bot.h"
@@ -29,10 +28,6 @@ extern "C" void PAD_HLE_SetRumbleEnabled(bool) {}
 extern "C" void SinAudio_SyncVoiceLanguage(uint8_t) noexcept {}
 namespace AxDspHle { void SetMixWorkerEnabled(bool) {} }
 void SetForceAspect(bool) {}
-void SetDynamicAspectMode(RuntimeConfigFile::AspectRatioMode) {}
-float CurrentProjectionAspectScale() noexcept { return 1.0f; }
-void SyncGuestUltrawideState() noexcept {}
-bool aurora_is_menu_pillarboxed() { return false; }
 
 namespace AimInput {
 void Install() {}

@@ -161,8 +161,6 @@ typedef enum _AuroraViewportPolicy {
   AURORA_VIEWPORT_STRETCH = 1, // Match content framebuffer aspect to the native surface
   AURORA_VIEWPORT_NATIVE = 2,  // Use active framebuffer pixels directly
   AURORA_VIEWPORT_16_9 = 3,    // Fixed 16:9 content framebuffer, letterboxed to the surface
-  AURORA_VIEWPORT_21_9 = 4,    // Fixed 21:9 content framebuffer, letterboxed to the surface
-  AURORA_VIEWPORT_32_9 = 5,    // Fixed 32:9 content framebuffer, letterboxed to the surface
 } AuroraViewportPolicy;
 
 /**
@@ -170,12 +168,6 @@ typedef enum _AuroraViewportPolicy {
  * When AURORA_VIEWPORT_NATIVE is used, GXSetTexCopySrc/GXSetTexCopyDst will use native framebuffer resolution.
  */
 void AuroraSetViewportPolicy(AuroraViewportPolicy policy);
-
-/**
- * Sets the horizontal projection aspect scale relative to the game's logical aspect ratio
- * (1.0 = unscaled; >1.0 widens full-screen perspective Hor+ and center-fits 2D HUD ortho draws).
- */
-void AuroraSetProjectionAspectScale(float scale);
 
 /**
  * Retrieves the current content framebuffer size.

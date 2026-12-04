@@ -59,8 +59,7 @@ void set_frame_buffer_scale(float scale);
 // Internal render size = aspect-fitted window size / divisor while an upscaler is active (1 = off).
 void set_upscale_divisor(float divisor, bool lockNative = false);
 void set_frame_buffer_aspect_fit(bool fit);
-void set_forced_aspect_ratio(float aspect);
-inline void set_force_aspect_16_9(bool force) { set_forced_aspect_ratio(force ? (16.f / 9.f) : 0.f); }
+void set_force_aspect_16_9(bool force);
 void set_present_surface_fill(bool fill);
 void lock_present_aspect_ratio(int width, int height);
 void unlock_present_aspect_ratio();

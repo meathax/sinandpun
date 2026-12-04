@@ -76,7 +76,6 @@
         "video/display_mode": "\"windowed\"",
         "video/widescreen": "true",
         "video/force_aspect": "false",
-        "video/aspect_ratio": "\"fill\"",
         "video/resolution_multiplier": "1.0",
         "video/frame_rate": "\"original\"",
         "video/frame_rate_cap": "1000",
@@ -169,53 +168,26 @@
     {
       "id": "aspect",
       "label": "Aspect ratio",
-      "help": "Choose the picture aspect ratio. 21:9 and 32:9 render true ultrawide with black bars top and bottom on 16:9 displays.",
+      "help": "Choose the Wii game's intended wide picture or a four-by-three picture.",
       "choices": [
         {
-          "label": "Fill window",
+          "label": "Widescreen",
           "set": {
             "video/widescreen": "true",
-            "video/force_aspect": "false",
-            "video/aspect_ratio": "\"fill\""
-          }
-        },
-        {
-          "label": "16:9",
-          "set": {
-            "video/widescreen": "true",
-            "video/force_aspect": "true",
-            "video/aspect_ratio": "\"16:9\""
-          }
-        },
-        {
-          "label": "21:9 (Ultrawide)",
-          "set": {
-            "video/widescreen": "true",
-            "video/force_aspect": "true",
-            "video/aspect_ratio": "\"21:9\""
-          }
-        },
-        {
-          "label": "32:9 (Super Ultrawide)",
-          "set": {
-            "video/widescreen": "true",
-            "video/force_aspect": "true",
-            "video/aspect_ratio": "\"32:9\""
+            "video/force_aspect": "false"
           }
         },
         {
           "label": "4:3",
           "set": {
             "video/widescreen": "false",
-            "video/force_aspect": "true",
-            "video/aspect_ratio": "\"4:3\""
+            "video/force_aspect": "true"
           }
         }
       ],
       "defaults": {
         "video/widescreen": "true",
-        "video/force_aspect": "false",
-        "video/aspect_ratio": "\"fill\""
+        "video/force_aspect": "false"
       },
       "group": "Display"
     },

@@ -298,22 +298,12 @@ MouseSample MouseNow() {
 }
 
 DualAnalog::Rect PictureRect(const MouseSample& ms) {
-    const RuntimeConfigFile::AspectRatioMode mode = RuntimeConfigFile::AspectRatio();
-    const bool widescreen = RuntimeConfigFile::WidescreenEnabled(true);
-    const float baseAspect = widescreen ? (16.0f / 9.0f) : (4.0f / 3.0f);
-    DualAnalog::Rect rect{};
     float l = 0.f, t = 0.f, w = 1.f, h = 1.f;
     if (ms.winW > 0.f && ms.winH > 0.f && aurora_get_present_viewport(&l, &t, &w, &h) && w > 0.f && h > 0.f) {
-        rect = {l * ms.winW, t * ms.winH, w * ms.winW, h * ms.winH};
-    } else {
-        const bool letterbox = RuntimeConfigFile::AspectRatioForcesBlackBars(mode);
-        const float targetAspect = letterbox ? RuntimeConfigFile::AspectRatioValue(mode) : baseAspect;
-        rect = DualAnalog::ContentRect(ms.winW, ms.winH, letterbox, targetAspect);
+        return {l * ms.winW, t * ms.winH, w * ms.winW, h * ms.winH};
     }
-    if (aurora_is_menu_pillarboxed()) {
-        return DualAnalog::CenterFitHorizontal(rect, baseAspect);
-    }
-    return rect;
+    return DualAnalog::ContentRect(ms.winW, ms.winH, RuntimeConfigFile::ForceAspectEnabled(),
+                                   RuntimeConfigFile::WidescreenEnabled() ? 16.0f / 9.0f : 4.0f / 3.0f);
 }
 
 void ConsumeMouseDelta(float& dx, float& dy) {

@@ -48,8 +48,6 @@ void GXInsertDebugMarker(const char* label) {
 
 void AuroraSetViewportPolicy(AuroraViewportPolicy policy) { aurora::gx::set_viewport_policy(policy); }
 
-void AuroraSetProjectionAspectScale(float scale) { aurora::gx::set_projection_aspect_scale(scale); }
-
 void AuroraGetSurfaceSize(u32* width, u32* height) {
   const auto windowSize = aurora::window::get_window_size();
   if (width != nullptr) {

@@ -154,186 +154,8 @@ struct DrawCache {
   uint32_t interpUniformBase = UINT32_MAX;
   u32 interpCurrentMatrix = 0;
   bool interpRecorded = false;
-  OrthoAdjust lastOrthoAdjust = OrthoAdjust::CenterFit;
-  float lastOrthoCenterX = 0.f;
 };
 DrawCache sDrawCache;
-
-bool ortho_samples_efb_copy(const ShaderInfo& info) noexcept {
-  for (size_t i = 0; i < info.sampledTextures.size(); ++i) {
-    if (info.sampledTextures.test(i) && g_gxState.copyTextures.contains(g_gxState.loadedTextures[i].data)) {
-      return true;
-    }
-  }
-  for (size_t i = 0; i < info.sampledIndTextures.size(); ++i) {
-    if (info.sampledIndTextures.test(i) && g_gxState.copyTextures.contains(g_gxState.loadedTextures[i].data)) {
-      return true;
-    }
-  }
-  return false;
-}
-
-uint32_t read_pos_scalar_bits(const uint8_t* p, unsigned bytes, bool le) noexcept {
-  if (bytes == 4) {
-    return le ? (uint32_t(p[0]) | (uint32_t(p[1]) << 8) | (uint32_t(p[2]) << 16) | (uint32_t(p[3]) << 24))
-              : ((uint32_t(p[0]) << 24) | (uint32_t(p[1]) << 16) | (uint32_t(p[2]) << 8) | uint32_t(p[3]));
-  }
-  if (bytes == 2) {
-    return le ? (uint32_t(p[0]) | (uint32_t(p[1]) << 8)) : ((uint32_t(p[0]) << 8) | uint32_t(p[1]));
-  }
-  return *p;
-}
-
-struct OrthoNdcBounds {
-  bool valid = false;
-  bool axisAligned = true;
-  float minX = 1e9f;
-  float maxX = -1e9f;
-  float minY = 1e9f;
-  float maxY = -1e9f;
-};
-
-OrthoNdcBounds compute_ortho_ndc_bounds(const ShaderConfig& config, const uint8_t* sourceVertices,
-                                        u16 vtxCount) noexcept {
-  OrthoNdcBounds out{};
-  if (sourceVertices == nullptr || vtxCount < 3 || vtxCount > 256 || config.vtxStride == 0) {
-    return out;
-  }
-  const auto& posAttr = config.attrs[GX_VA_POS];
-  if (posAttr.attrType == GX_NONE || posAttr.cnt < 2) {
-    return out;
-  }
-  const unsigned bytes = posAttr.compType == GX_F32 ? 4 : (posAttr.compType == GX_S16 || posAttr.compType == GX_U16 ? 2 : 1);
-  for (u16 i = 0; i < vtxCount; ++i) {
-    const uint8_t* vertex = sourceVertices + size_t(i) * config.vtxStride;
-    uint32_t matrix = g_gxState.currentPnMtx;
-    if (config.attrs[GX_VA_PNMTXIDX].attrType != GX_NONE) {
-      matrix = (vertex[config.attrs[GX_VA_PNMTXIDX].offset] & 63u) / 3u;
-    }
-    if (matrix >= MaxPnMtx) {
-      return {};
-    }
-    const auto& mv = g_gxState.pnMtx[matrix].pos;
-    if (std::abs(mv.m0[1]) > 1e-4f || std::abs(mv.m1[0]) > 1e-4f) {
-      out.axisAligned = false;
-    }
-    const uint8_t* p = vertex + posAttr.offset;
-    bool le = false;
-    if (posAttr.attrType == GX_INDEX8 || posAttr.attrType == GX_INDEX16) {
-      const uint32_t index = read_pos_scalar_bits(p, posAttr.attrType == GX_INDEX8 ? 1 : 2, false);
-      const auto& array = g_gxState.arrays[GX_VA_POS];
-      const uint64_t offset = uint64_t(index) * posAttr.stride;
-      if (!array.data || offset + uint64_t(posAttr.cnt) * bytes > array.size) {
-        return {};
-      }
-      p = static_cast<const uint8_t*>(array.data) + offset;
-      le = posAttr.le;
-    }
-    float pos[3]{0.f, 0.f, 0.f};
-    const unsigned comps = std::min<unsigned>(3, posAttr.cnt);
-    for (unsigned c = 0; c < comps; ++c) {
-      const uint32_t bits = read_pos_scalar_bits(p + bytes * c, bytes, le);
-      float value = 0.f;
-      switch (posAttr.compType) {
-      case GX_F32:
-        std::memcpy(&value, &bits, sizeof(value));
-        break;
-      case GX_S8:
-        value = static_cast<float>(static_cast<int8_t>(bits));
-        break;
-      case GX_S16:
-        value = static_cast<float>(static_cast<int16_t>(bits));
-        break;
-      default:
-        value = static_cast<float>(bits);
-        break;
-      }
-      if (posAttr.compType != GX_F32) {
-        value = std::ldexp(value, -int(posAttr.frac));
-      }
-      if (!std::isfinite(value)) {
-        return {};
-      }
-      pos[c] = value;
-    }
-    const float vx = mv.m0[0] * pos[0] + mv.m0[1] * pos[1] + mv.m0[2] * pos[2] + mv.m0[3];
-    const float vy = mv.m1[0] * pos[0] + mv.m1[1] * pos[1] + mv.m1[2] * pos[2] + mv.m1[3];
-    const float ndcX = g_gxState.proj.m0[0] * vx + g_gxState.proj.m0[3];
-    const float ndcY = g_gxState.proj.m1[1] * vy + g_gxState.proj.m1[3];
-    if (!std::isfinite(ndcX) || !std::isfinite(ndcY)) {
-      return {};
-    }
-    out.minX = std::min(out.minX, ndcX);
-    out.maxX = std::max(out.maxX, ndcX);
-    out.minY = std::min(out.minY, ndcY);
-    out.maxY = std::max(out.maxY, ndcY);
-  }
-  out.valid = true;
-  return out;
-}
-
-struct OrthoClassification {
-  OrthoAdjust adjust = OrthoAdjust::CenterFit;
-  float centerX = 0.f;
-};
-
-OrthoClassification classify_ortho_draw(const ShaderConfig& config, const ShaderInfo& info,
-                                        const uint8_t* sourceVertices, u16 vtxCount) noexcept {
-  if (ortho_samples_efb_copy(info)) {
-    return {OrthoAdjust::FullScreen, 0.f};
-  }
-  const bool textured = info.sampledTextures.any() || info.sampledIndTextures.any();
-  const OrthoNdcBounds b = compute_ortho_ndc_bounds(config, sourceVertices, vtxCount);
-  if (!b.valid) {
-    return {OrthoAdjust::CenterFit, 0.f};
-  }
-  const bool fullWidth = b.minX <= -0.95f && b.maxX >= 0.95f;
-  if (!textured) {
-    // Untextured full-width quads (fades, flashes, cutscene letterbox bars, dim overlays)
-    // span the entire ultrawide surface (unless clipped by menu 16:9 pillarbox at present).
-    if (vtxCount <= 6 && fullWidth) {
-      return {OrthoAdjust::FullScreen, 0.f};
-    }
-  } else if (fullWidth && !gfx::is_offscreen()) {
-    // Full-width textured 2D panels/backgrounds (main menu, pause menu, file select, rankings,
-    // title/result cards) trigger 16:9 pillarboxing with black borders left and right.
-    g_gxState.frameHas16x9MenuOverlay = true;
-    return {OrthoAdjust::CenterFit, 0.f};
-  }
-
-  // While a 16:9 menu is active, keep all 2D draws inside the centered 16:9 frame.
-  if (g_gxState.frameHas16x9MenuOverlay || g_gxState.prevFrameHad16x9MenuOverlay) {
-    return {OrthoAdjust::CenterFit, 0.f};
-  }
-
-  // Gameplay HUD edge-anchoring: move corner HUD groups outward to match 16:9 edge margins
-  // while keeping crosshairs, lock-on markers, and playfield sprites at their true ultrawide
-  // screen positions (PreserveCenter) without stretching.
-  const float height = b.maxY - b.minY;
-  const float centerX = 0.5f * (b.minX + b.maxX);
-  if (b.axisAligned && height > 0.f && height <= 0.24f) {
-    // Top-left HUD: (Y) - Help, TIME label, TIME progress bar
-    if (b.minY >= 0.56f && centerX <= -0.10f) {
-      return {OrthoAdjust::ShiftLeft, 0.f};
-    }
-    // Top-right HUD: SCORE, score digits, timer digits, MULTIPLIER, xN.N
-    if ((b.minY >= 0.56f && b.minX >= 0.05f) || (b.minY >= 0.30f && b.maxY <= 0.65f && b.minX >= 0.45f)) {
-      return {OrthoAdjust::ShiftRight, 0.f};
-    }
-    // Bottom-left HUD: player name (ISA/KACHI), HP numbers, health bar
-    if (b.maxY <= -0.60f && centerX < 0.0f && b.maxX < 0.15f) {
-      return {OrthoAdjust::ShiftLeft, 0.f};
-    }
-    // Bottom-right HUD: Destroyed label and counter
-    if (b.maxY <= -0.60f && b.minX >= 0.15f) {
-      return {OrthoAdjust::ShiftRight, 0.f};
-    }
-  }
-  // Gameplay playfield 2D draws (crosshair / GunSight, charge ring, 3D lock-on markers,
-  // enemy indicators, floating scores): keep their center at true [-1, +1] ultrawide NDC
-  // while scaling width by 1/scale so circles stay circular and align 1:1 with 3D aim.
-  return {OrthoAdjust::PreserveCenter, centerX};
-}
 
 struct PnMtxUsage {
   uint16_t mask = 0;
@@ -773,15 +595,7 @@ static void push_gx_draw(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, gfx::Rang
   if (directParticles && !nativeScene && frame_interpolation_active() && state.projType == GX_PERSPECTIVE)
     audit_note_direct_particle_draw();
   const bool indexedMatrices = state.vtxDesc[GX_VA_PNMTXIDX] != GX_NONE;
-  const OrthoClassification orthoClass =
-      (orthoDraw && state.projectionAspectScale > 1.0001f)
-          ? classify_ortho_draw(cache.config.shaderConfig, cache.shaderInfo, sourceVertices, vtxCount)
-          : OrthoClassification{};
-  const bool orthoChanged = orthoDraw &&
-      (orthoClass.adjust != cache.lastOrthoAdjust ||
-       (orthoClass.adjust == OrthoAdjust::PreserveCenter &&
-        std::abs(orthoClass.centerX - cache.lastOrthoCenterX) > 1e-4f));
-  bool uniformValid = (state.dirty & DirtyUniform) == 0 && cache.uniformRange.size != 0 && !orthoChanged;
+  bool uniformValid = (state.dirty & DirtyUniform) == 0 && cache.uniformRange.size != 0;
   if (uniformValid && interpolate != cache.interpRecorded)
     uniformValid = false;
   // A block holds one interpolated live matrix, so each live matrix gets its own block.
@@ -798,9 +612,7 @@ static void push_gx_draw(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, gfx::Rang
     usage = pn_mtx_usage(vertices, vtxCount, vtxStride);
   }
   if (!uniformValid) {
-    cache.uniformRange = build_uniform(cache.shaderInfo, orthoClass.adjust, orthoClass.centerX);
-    cache.lastOrthoAdjust = orthoClass.adjust;
-    cache.lastOrthoCenterX = orthoClass.centerX;
+    cache.uniformRange = build_uniform(cache.shaderInfo);
     state.dirty &= ~DirtyUniform;
     cache.interpUniformBase = UINT32_MAX;
     cache.interpRecorded = false;

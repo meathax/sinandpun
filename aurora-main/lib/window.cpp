@@ -61,7 +61,7 @@ SDL_Window* g_window;
 SDL_Renderer* g_renderer;
 float g_frameBufferScale = 0.f;
 std::atomic_bool g_frameBufferAspectFit = true;
-std::atomic<float> g_forcedAspectRatio{0.f};
+std::atomic_bool g_forceAspect169{false};
 std::atomic<float> g_upscaleDivisor{1.f};
 std::atomic<bool> g_upscaleLockNative{false}; // DLAA: window-fitted internal size, no resolution multiplier
 std::atomic_bool g_presentSurfaceFill = false;
@@ -787,19 +787,18 @@ AuroraWindowSize get_window_size() {
   const float upscaleDivisor = g_upscaleDivisor.load(std::memory_order_acquire);
   const bool upscaling = upscaleDivisor > 1.001f || g_upscaleLockNative.load(std::memory_order_acquire);
   const float frameBufferScale = upscaling ? 0.f : g_frameBufferScale;
-  const float forcedAspect = g_forcedAspectRatio.load(std::memory_order_acquire);
-  if (forcedAspect > 0.f && native_fb_w > 0 && native_fb_h > 0) {
+  if (g_forceAspect169.load(std::memory_order_acquire) && native_fb_w > 0 && native_fb_h > 0) {
     if (frameBufferScale > 0.f && baseW > 0 && baseH > 0) {
       const auto [scaledW, scaledH] =
           scale_frame_buffer_to_aspect(static_cast<int>(baseW), static_cast<int>(baseH),
-                                       frameBufferScale, forcedAspect);
+                                       frameBufferScale, 16.f / 9.f);
       fb_w = scaledW;
       fb_h = scaledH;
     } else {
       fb_w = std::min(native_fb_w,
-                      std::max(1, static_cast<int>(std::lround(static_cast<double>(native_fb_h) * forcedAspect))));
+                      std::max(1, static_cast<int>(std::lround(native_fb_h * (16.f / 9.f)))));
       fb_h = std::min(native_fb_h,
-                      std::max(1, static_cast<int>(std::lround(static_cast<double>(native_fb_w) / forcedAspect))));
+                      std::max(1, static_cast<int>(std::lround(native_fb_w * (9.f / 16.f)))));
     }
   } else if (g_frameBufferAspectFit.load(std::memory_order_acquire) && baseW > 0 && baseH > 0) {
     float renderScale = frameBufferScale > 0.f ? frameBufferScale : 1.f;
@@ -1042,12 +1041,11 @@ void set_frame_buffer_aspect_fit(bool fit) {
   request_frame_buffer_resize();
 }
 
-void set_forced_aspect_ratio(float aspect) {
-  const float normalized = (std::isfinite(aspect) && aspect > 0.f) ? aspect : 0.f;
-  if (g_forcedAspectRatio.load(std::memory_order_relaxed) == normalized) {
+void set_force_aspect_16_9(bool force) {
+  if (g_forceAspect169.load(std::memory_order_relaxed) == force) {
     return;
   }
-  g_forcedAspectRatio.store(normalized, std::memory_order_release);
+  g_forceAspect169.store(force, std::memory_order_release);
   request_frame_buffer_resize();
 }
 
@@ -1073,8 +1071,8 @@ void unlock_present_aspect_ratio() {
 }
 
 bool get_present_aspect_ratio(float& aspect) noexcept {
-  if (const float forcedAspect = g_forcedAspectRatio.load(std::memory_order_acquire); forcedAspect > 0.f) {
-    aspect = forcedAspect;
+  if (g_forceAspect169.load(std::memory_order_acquire)) {
+    aspect = 16.f / 9.f;
     return true;
   }
   if (g_presentSurfaceFill.load(std::memory_order_acquire) && g_window != nullptr) {

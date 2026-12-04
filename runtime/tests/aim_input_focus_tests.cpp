@@ -20,7 +20,6 @@ static int g_failures = 0;
 
 SDL_Window* aurora_get_window() { return nullptr; }
 bool aurora_get_present_viewport(float*, float*, float*, float*) { return false; }
-bool aurora_is_menu_pillarboxed() { return false; }
 static SDL_Gamepad* testPad=nullptr;
 static SDL_Gamepad* secondPad=nullptr;
 SDL_Gamepad* PADGetSDLGamepadForPort(u32 port) { return port == 0 ? testPad : port == 1 ? secondPad : nullptr; }

@@ -104,7 +104,6 @@ wgpu::Texture headless_present_target(uint32_t width, uint32_t height, wgpu::Tex
 // Last presented picture rectangle as fractions of the surface (left, top, width, height); mouse mapping reads it.
 std::mutex g_presentVpMutex;
 std::optional<std::array<float, 4>> g_presentVp;
-std::atomic_bool g_menuPillarboxed{false};
 
 std::atomic<bool> g_metalfxRequested{false};
 std::atomic<bool> g_metalfxSupported{false};
@@ -735,12 +734,6 @@ void end_frame_gx(imgui::DrawData imguiDrawData, uint64_t reflexFrame) noexcept 
     presentSource.format = displayCopy->format;
   }
   gx::g_gxState.displayCopyProduced = false;
-  const bool menuPillarbox = gx::g_gxState.frameHas16x9MenuOverlay;
-  gx::g_gxState.prevFrameHad16x9MenuOverlay = menuPillarbox;
-  gx::g_gxState.frameHas16x9MenuOverlay = false;
-  const float menuPillarboxScale =
-      (menuPillarbox && gx::g_gxState.projectionAspectScale > 1.0001f) ? gx::g_gxState.projectionAspectScale : 1.f;
-  g_menuPillarboxed.store(menuPillarboxScale > 1.0001f, std::memory_order_release);
   const auto surfaceWidth = webgpu::g_graphicsConfig.surfaceConfiguration.width;
   const auto surfaceHeight = webgpu::g_graphicsConfig.surfaceConfiguration.height;
   float presentAspect = 0.f;
@@ -781,7 +774,7 @@ void end_frame_gx(imgui::DrawData imguiDrawData, uint64_t reflexFrame) noexcept 
   const bool black = video::is_black();
   const float brightness = video::brightness();
   gfx::end_frame([reflexFrame, black, brightness, metalfxEnabled, integerPresentation, sampler,
-                  rmlBindGroup = std::move(rmlBindGroup), rmlOverlay, viewport, menuPillarboxScale,
+                  rmlBindGroup = std::move(rmlBindGroup), rmlOverlay, viewport,
                   presentSource, displayCopy = std::move(displayCopy), pixelPerfectGui, schedule, sealedAt,
                   imguiDrawData = std::move(imguiDrawData)](
                      wgpu::CommandEncoder& encoder, std::vector<gfx::AfterSubmitCallback> afterSubmitCallbacks,
@@ -954,26 +947,8 @@ void end_frame_gx(imgui::DrawData imguiDrawData, uint64_t reflexFrame) noexcept 
           }
 
           pass.SetBindGroup(0, presentBindGroup, 0, nullptr);
-          const auto presentSurfaceW = webgpu::g_graphicsConfig.surfaceConfiguration.width;
-          const auto presentSurfaceH = webgpu::g_graphicsConfig.surfaceConfiguration.height;
-          set_present_viewport(pass, viewport, presentSurfaceW, presentSurfaceH);
-          if (menuPillarboxScale > 1.0001f && viewport.width > 0.f && viewport.height > 0.f &&
-              presentSurfaceW > 0 && presentSurfaceH > 0) {
-            const uint32_t centerW = std::clamp(
-                static_cast<uint32_t>(std::lround(static_cast<double>(viewport.width) /
-                                                  static_cast<double>(menuPillarboxScale))),
-                1u, presentSurfaceW);
-            const uint32_t centerX = static_cast<uint32_t>(std::clamp<long>(
-                std::lround(static_cast<double>(viewport.left) +
-                            (static_cast<double>(viewport.width) - static_cast<double>(centerW)) * 0.5),
-                0L, static_cast<long>(presentSurfaceW - centerW)));
-            const uint32_t scissorY = static_cast<uint32_t>(std::clamp<long>(
-                std::lround(static_cast<double>(viewport.top)), 0L, static_cast<long>(presentSurfaceH - 1u)));
-            const uint32_t scissorH = std::min(
-                presentSurfaceH - scissorY,
-                std::max(1u, static_cast<uint32_t>(std::lround(static_cast<double>(viewport.height)))));
-            pass.SetScissorRect(centerX, scissorY, centerW, scissorH);
-          }
+          set_present_viewport(pass, viewport, webgpu::g_graphicsConfig.surfaceConfiguration.width,
+                               webgpu::g_graphicsConfig.surfaceConfiguration.height);
 
           if (!black) {
             pass.Draw(3);
@@ -1312,14 +1287,6 @@ bool aurora_get_present_viewport(float* left, float* top, float* width, float* h
 #endif
   (void)left; (void)top; (void)width; (void)height;
   return false;
-}
-
-bool aurora_is_menu_pillarboxed() {
-#ifdef AURORA_ENABLE_GX
-  return aurora::g_menuPillarboxed.load(std::memory_order_acquire);
-#else
-  return false;
-#endif
 }
 
 AuroraWindowSize aurora_get_window_size() {
