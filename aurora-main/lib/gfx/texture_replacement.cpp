@@ -21,6 +21,7 @@
 #include <algorithm>
 #include <array>
 #include <charconv>
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <cstring>
@@ -157,6 +158,19 @@ struct ActiveUpload {
   uint64_t bytes = 0;
 };
 std::vector<ActiveUpload> s_activeUploads;
+// Preload: every file replacement is loaded and published up front (low priority, with backpressure) so no
+// texture is decoded, created or uploaded the first time it appears during gameplay.
+std::atomic<size_t> s_publishBacklog{0};
+uint64_t s_preloadQueuedBytes = 0;
+constexpr uint64_t kPreloadBudgetBytes = 2ull << 30;
+constexpr size_t kPreloadMaxBacklog = 8;
+bool preload_enabled() {
+  static const bool on = [] {
+    const char* v = std::getenv("SIN_HD_PRELOAD");
+    return !(v && *v == '0');
+  }();
+  return on;
+}
 constexpr uint64_t kChunkedUploadThreshold = 8ull << 20;
 constexpr uint64_t kChunkedUploadFrameBudget = 6ull << 20;
 constexpr size_t kMaxActiveUploads = 2;
@@ -818,6 +832,15 @@ std::optional<gfx::dds::MipTail> load_thumbnail(const EntryLoadSnapshot& entry) 
   return gfx::dds::parse_dds_mip_tail({bytes.data(), bytes.size()}, gx::texture::ReplacementThumbnailDim);
 }
 
+// Thumbnails always run; preload (full-tier) jobs wait while published work is backed up, so decoded
+// textures do not pile up in RAM faster than the frame loop can upload them.
+auto runnable_low_job_locked() {
+  const bool backlogOk =
+      s_workerCompletions.size() + s_publishBacklog.load(std::memory_order_relaxed) < kPreloadMaxBacklog;
+  return std::find_if(s_lowPriorityJobs.begin(), s_lowPriorityJobs.end(),
+                      [&](const LoadJob& j) { return j.tier != Tier::Full || backlogOk; });
+}
+
 void worker_main(std::stop_token token) {
   std::stop_callback notifyOnStop{token, [] { s_jobCv.notify_all(); }};
   while (true) {
@@ -826,7 +849,7 @@ void worker_main(std::stop_token token) {
       std::unique_lock lock{s_jobMutex};
       s_jobCv.wait(lock, [&] {
         return token.stop_requested() ||
-               (!s_workersPaused && (!s_highPriorityJobs.empty() || !s_lowPriorityJobs.empty()));
+               (!s_workersPaused && (!s_highPriorityJobs.empty() || runnable_low_job_locked() != s_lowPriorityJobs.end()));
       });
       if (token.stop_requested()) {
         return;
@@ -835,8 +858,9 @@ void worker_main(std::stop_token token) {
         job = std::move(s_highPriorityJobs.front());
         s_highPriorityJobs.pop_front();
       } else {
-        job = std::move(s_lowPriorityJobs.front());
-        s_lowPriorityJobs.pop_front();
+        const auto low = runnable_low_job_locked();
+        job = std::move(*low);
+        s_lowPriorityJobs.erase(low);
       }
     }
 
@@ -932,6 +956,8 @@ void stop_worker_pool() {
   }
   s_readyPublishes.clear();
   s_activeUploads.clear();
+  s_publishBacklog = 0;
+  s_preloadQueuedBytes = 0;
 }
 
 void queue_full_load(const EntryLoadSnapshot& entry) {
@@ -944,9 +970,31 @@ void queue_full_load(const EntryLoadSnapshot& entry) {
   const auto [it, inserted] = s_pendingFullLoads.emplace(entry.id, priority);
   if (!inserted) {
     it->second = priority;
+    // Still waiting in the preload queue: the game needs it now.
+    const auto low = std::find_if(s_lowPriorityJobs.begin(), s_lowPriorityJobs.end(), [&](const LoadJob& j) {
+      return j.tier == Tier::Full && j.entry.id == entry.id;
+    });
+    if (low != s_lowPriorityJobs.end()) {
+      s_highPriorityJobs.push_back(std::move(*low));
+      s_lowPriorityJobs.erase(low);
+      s_jobCv.notify_one();
+    }
     return;
   }
   s_highPriorityJobs.push_back({.tier = Tier::Full, .entry = entry});
+  s_jobCv.notify_one();
+}
+
+void queue_preload(const EntryLoadSnapshot& entry) {
+  if constexpr (!gx::texture::AsyncTextureReplacements) {
+    return;
+  }
+  start_worker_pool();
+  std::lock_guard lock{s_jobMutex};
+  if (!s_pendingFullLoads.emplace(entry.id, 0).second) {
+    return;
+  }
+  s_lowPriorityJobs.push_back({.tier = Tier::Full, .entry = entry});
   s_jobCv.notify_one();
 }
 
@@ -1407,7 +1455,7 @@ void clear_replacement_runtime_state_locked(std::vector<std::shared_ptr<VirtualR
 bool is_source_key(const ReplacementKey& key) noexcept { return std::holds_alternative<TextureSourceKey>(key); }
 
 ReplacementRegistration register_file_replacement(TextureSourceKey key, std::filesystem::path path,
-                                                  ReplacementOptions options) {
+                                                  ReplacementOptions options, bool preload = false) {
   std::lock_guard lk(s_registryMutex);
   ReplacementKey replacementKey{key};
   ReplacementRegistration registration{
@@ -1429,6 +1477,9 @@ ReplacementRegistration register_file_replacement(TextureSourceKey key, std::fil
   queue_thumbnail_load(snapshot);
   erase_cache_locked(replacementKey);
   gx::clear_static_texture_cache();
+  if (preload) {
+    queue_preload(snapshot);
+  }
   return registration;
 }
 } // namespace
@@ -1734,7 +1785,16 @@ ReplacementGroup load_replacement_directory(const std::filesystem::path& root, R
       continue;
     }
     registeredKeys.insert(*parsed);
-    group.registrations.push_back(register_file_replacement(*parsed, candidate.path, options));
+    bool preload = false;
+    if (preload_enabled()) {
+      std::error_code sizeEc;
+      const auto fileBytes = std::filesystem::file_size(candidate.path, sizeEc);
+      if (!sizeEc && s_preloadQueuedBytes + fileBytes <= kPreloadBudgetBytes) {
+        s_preloadQueuedBytes += fileBytes;
+        preload = true;
+      }
+    }
+    group.registrations.push_back(register_file_replacement(*parsed, candidate.path, options, preload));
   }
 
   Log.info("Loaded {} texture replacement registrations from {}", group.registrations.size(),
@@ -1946,6 +2006,10 @@ StreamingStats process_streaming() noexcept {
   }
   s_readyPublishes = std::move(deferred);
   pump_active_uploads(chunkBudget);
+  const size_t backlog = s_readyPublishes.size() + s_activeUploads.size();
+  if (s_publishBacklog.exchange(backlog, std::memory_order_relaxed) != backlog) {
+    s_jobCv.notify_all();
+  }
   stats.pendingLoads = pending_full_load_count();
   return stats;
 }
