@@ -794,7 +794,11 @@ void populate_pipeline_config(PipelineConfig& config, GXPrimitive primitive, GXV
       .blendFacSrc = blendFactor(g_gxState.blendFacSrc),
       .blendFacDst = blendFactor(g_gxState.blendFacDst),
       .blendOp = g_gxState.blendOp,
-      .dstAlpha = alphaUpdate ? g_gxState.dstAlpha : UINT32_MAX,
+      // Only disabled / zero / non-zero matter to the pipeline; the value itself is the dynamic blend
+      // constant (DrawData::dstAlpha). Keying the real value compiled one PSO per GXSetDstAlpha level.
+      .dstAlpha = !alphaUpdate || g_gxState.dstAlpha == UINT32_MAX ? UINT32_MAX
+                  : g_gxState.dstAlpha == 0                       ? 0u
+                                                                  : 255u,
       .polygonOffsetBits = std::bit_cast<uint32_t>(polygonOffset),
       .polygonOffsetScaleBits = std::bit_cast<uint32_t>(polygonOffsetScale),
       .polygonOffsetClampBits = std::bit_cast<uint32_t>(g_gxState.clamp),

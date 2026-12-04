@@ -86,6 +86,10 @@ ReplacementRegistration register_virtual_replacement(std::string_view path, Virt
 ReplacementRegistration register_replacement(ReplacementKey key, RawTextureReplacement replacement,
                                              ReplacementOptions options = {});
 void unregister_replacement(const ReplacementRegistration& registration);
+/// Swaps the pixels of an existing raw registration (same key) without the global texture-cache
+/// clear that register/unregister perform: only textures already bound to this replacement are
+/// re-resolved. Returns false if the registration is unknown or not raw.
+bool update_replacement(const ReplacementRegistration& registration, RawTextureReplacement replacement);
 void unregister_replacements(std::span<const ReplacementRegistration> registrations);
 void unregister_replacements(const ReplacementGroup& group);
 void unregister_replacements(const ReplacementKey& key);

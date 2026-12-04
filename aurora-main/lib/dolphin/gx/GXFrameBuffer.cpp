@@ -17,9 +17,10 @@
 
 namespace {
 // Color copies wait for compiling pipelines so bakes the guest keeps (icons, thumbnails) are never
-// missing draws. Only large copies that recur every frame, like post-processing, may skip.
+// missing draws. Copies that recur every frame (post-processing, bloom/reduction chains of any size)
+// may skip: a draw dropped while its pipeline compiles is redrawn next frame. Waiting there blocked the
+// render worker on every not-yet-compiled pipeline of the whole scene pass in front of the copy.
 constexpr u32 CopyWarmupFrames = 8;
-constexpr u32 SmallCopyAreaDivisor = 4;
 constexpr u32 ProbeMaxBytes = 256;
 constexpr size_t MaxProbes = 32;
 
@@ -186,11 +187,7 @@ void copy_tex(const void* dest, GXBool clear, u32 copyControl) noexcept {
   const auto clearAlpha = clear && g_gxState.alphaUpdate && efb_has_alpha(g_gxState.pixelFmt);
   const auto clearDepth = clear && g_gxState.depthUpdate;
   const auto src = g_gxState.texCopySrc;
-  const auto [fbWidth, fbHeight] = logical_fb_size();
-  const bool smallCopy = static_cast<u64>(std::max(src.width, 0)) * std::max(src.height, 0) * SmallCopyAreaDivisor <=
-                         static_cast<u64>(fbWidth) * fbHeight;
-  const bool persistent =
-      !is_depth_format(texCopyFmt) && (smallCopy || copy.consecutiveFrames < CopyWarmupFrames);
+  const bool persistent = !is_depth_format(texCopyFmt) && copy.consecutiveFrames < CopyWarmupFrames;
   gfx::resolve_pass_into(copy.handle, rect, clearColor, clearAlpha, clearDepth, g_gxState.clearColor,
                          clear_depth_value(), texCopyFmt, g_gxState.pixelFmt,
                          {

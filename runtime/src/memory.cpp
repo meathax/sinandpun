@@ -144,6 +144,10 @@ void ClearPageTable() {
     }
 }
 
+// Set by the first registration and never cleared. Every Read*Slow call consults the deferred-read
+// list; without this flag each one took DeferredReadMutex even though nothing has registered.
+std::atomic_bool g_anyDeferredReads{false};
+
 } // namespace
 
 uint64_t Memory::RegisterDeferredRead(uint32_t addr, size_t length,
@@ -154,6 +158,7 @@ uint64_t Memory::RegisterDeferredRead(uint32_t addr, size_t length,
     }
 
     std::lock_guard lock{DeferredReadMutex()};
+    g_anyDeferredReads.store(true, std::memory_order_release);
     uint64_t token = NextDeferredReadToken()++;
     if (token == 0) token = NextDeferredReadToken()++;
     DeferredReads().push_back({token, addr, length, callback, user});
@@ -190,6 +195,9 @@ void Memory::ClearDeferredReads() {
 }
 
 bool MemoryInline::ResolveDeferredReads(uint32_t addr, size_t length) {
+    if (!g_anyDeferredReads.load(std::memory_order_acquire)) {
+        return false;
+    }
     std::vector<DeferredRead> matches;
     std::vector<uint32_t> affectedPages;
     {

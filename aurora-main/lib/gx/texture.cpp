@@ -17,6 +17,8 @@
 
 #include <algorithm>
 #include <atomic>
+#include <mutex>
+#include <vector>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -143,6 +145,9 @@ gfx::LruCache<GXState::CopyTextureKey, GXState::CopyTextureRef> s_copyCache{
 uint64_t s_frameCount = 0;
 uint64_t s_bindGeneration = 1;
 std::atomic<uint64_t> s_pendingInvalidations = 0;
+std::mutex s_pendingReplacementMutex;
+std::vector<uint64_t> s_pendingReplacementInvalidations;
+std::atomic_bool s_hasPendingReplacementInvalidations{false};
 std::atomic<uint64_t> s_pendingCacheClears = 0;
 uint64_t s_validationRevision = 1;
 bool s_validationRevisionUsed = false;
@@ -168,6 +173,16 @@ void apply_pending_invalidations() noexcept {
   const uint64_t pendingInvalidations = s_pendingInvalidations.exchange(0, std::memory_order_acq_rel);
   if (pendingCacheClears != 0) {
     do_clear_static_texture_cache();
+  }
+  if (s_hasPendingReplacementInvalidations.exchange(false, std::memory_order_acq_rel)) {
+    std::vector<uint64_t> ids;
+    {
+      std::lock_guard lock{s_pendingReplacementMutex};
+      ids.swap(s_pendingReplacementInvalidations);
+    }
+    for (const uint64_t id : ids) {
+      texture::invalidate_replacement(id);
+    }
   }
   s_bindGeneration += pendingCacheClears + pendingInvalidations;
   if (s_bindGeneration == 0) {
@@ -677,6 +692,15 @@ size_t tlut_source_size(u16 numEntries) noexcept { return static_cast<size_t>(nu
 
 void invalidate_bindings() noexcept { s_pendingInvalidations.fetch_add(1, std::memory_order_release); }
 
+void request_replacement_invalidation(uint64_t replacementId) noexcept {
+  {
+    std::lock_guard lock{s_pendingReplacementMutex};
+    s_pendingReplacementInvalidations.push_back(replacementId);
+  }
+  s_hasPendingReplacementInvalidations.store(true, std::memory_order_release);
+  s_pendingInvalidations.fetch_add(1, std::memory_order_release);
+}
+
 void invalidate_sources() noexcept {
   // Nothing was validated since the last bump, so every entry is already stale.
   if (!s_validationRevisionUsed) {
@@ -877,7 +901,10 @@ void end_frame() noexcept {
   s_stats.publishBytes = streamingStats.publishBytes;
   ++s_frameCount;
   apply_pending_invalidations();
-  sweep_object_caches();
+  // Idle expiry is 600 frames; walking every texture/TLUT entry each frame bought nothing.
+  if ((s_frameCount & 15) == 0) {
+    sweep_object_caches();
+  }
   s_copyCache.end_frame();
   s_contentCache.end_frame();
   update_cache_stats();

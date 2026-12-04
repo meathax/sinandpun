@@ -62,6 +62,9 @@ std::atomic<uint64_t> g_head{0};
 std::atomic<uint64_t> g_tail{0};
 std::atomic<bool> g_consumerWaiting{false};
 std::atomic<bool> g_producerWaiting{false};
+// Tail the waiting producer needs. The worker wakes it only once this is reached (the waiter also
+// wakes every 1 ms to service guest timing); notifying per record cost a context switch per GX call.
+std::atomic<uint64_t> g_producerWaitTarget{0};
 std::mutex g_headMutex;
 std::condition_variable g_headCv;
 std::mutex g_tailMutex;
@@ -123,6 +126,7 @@ void WaitForTail(uint64_t minTail, bool service) {
         {
             PerfStats::WaitScope wait;
             std::unique_lock lock{g_tailMutex};
+            g_producerWaitTarget.store(minTail, std::memory_order_relaxed);
             g_producerWaiting.store(true, std::memory_order_seq_cst);
             if (g_tail.load(std::memory_order_seq_cst) < minTail) {
                 WaitTailBriefly(lock);
@@ -278,7 +282,8 @@ void WorkerMain() {
             }
             tail += header->size;
             g_tail.store(tail, std::memory_order_seq_cst);
-            if (g_producerWaiting.load(std::memory_order_seq_cst)) {
+            if (g_producerWaiting.load(std::memory_order_seq_cst) &&
+                tail >= g_producerWaitTarget.load(std::memory_order_relaxed)) {
                 std::lock_guard lock{g_tailMutex};
                 g_tailCv.notify_all();
             }

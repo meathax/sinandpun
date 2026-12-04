@@ -6,6 +6,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <memory>
+#include <vector>
 #include <limits>
 
 namespace ButtonPrompts {
@@ -14,49 +15,66 @@ void SetCombat(bool active) { combatPrompts.store(active, std::memory_order_rela
 
 bool Update() {
     // GX-worker-owned storage: the raw registration borrows the pixel bytes.
+    // Both variants (menu, combat) are rasterised once per settings generation. Switching context
+    // (pause, menus, cutscene layers) then only swaps the borrowed bytes through update_replacement,
+    // which re-resolves this one texture instead of clearing the whole texture cache.
     static uint32_t generation=std::numeric_limits<uint32_t>::max();
-    static std::unique_ptr<Atlas> pixels;
-    static std::vector<uint8_t> hdPixels;  // borrowed by the registration; replaced only after re-registering
+    static bool wiiStyle=false;
+    static std::unique_ptr<Atlas> atlas[2];
+    static std::vector<uint8_t> hd[2];
+    static int shown=-1;
     static aurora::texture::ReplacementRegistration registration;
     const uint32_t next=AimSettings::Generation();
-    static bool previousCombat = false;
     const bool combat = combatPrompts.load(std::memory_order_relaxed);
-    if (next==generation && previousCombat==combat) return false;
-    previousCombat = combat;
+    const int want = combat ? 1 : 0;
+    if (next==generation && (wiiStyle || want==shown)) return false;
     const auto settings = AimSettings::Get();
     static const bool trace = std::getenv("SIN_PROMPT_TRACE") != nullptr;
     if (trace) std::fprintf(stderr, "[prompts] context=%s generation=%u style=%u\n",
                             combat ? "combat" : "menu", next, static_cast<unsigned>(settings.buttonPromptStyle));
-    generation=next;
-    if (settings.buttonPromptStyle == AimSettings::ButtonPromptStyle::Wii) {
-        if (registration.id != 0) {
-            aurora::texture::unregister_replacement(registration);
-            registration = {};
-            pixels.reset();
-            hdPixels.clear();
-            return true;
-        }
-        return false;
-    }
-    auto candidate=std::make_unique<Atlas>();
-    BuildAtlas(settings, *candidate, combat);
-    if (pixels && *pixels==*candidate) return false;
     // Exact R2VE01 texture.arc/BTN/TEX0 base-level identity. No pointer or
     // dimensions-only matching: unrelated 256x256 textures remain untouched.
     const aurora::texture::TextureSourceKey key{
         .textureHash=0x7d9cbe2a23379258ull,.width=256,.height=256,.format=6
     };
-    // 4x atlas (1024x1024 + mips) so prompts stay sharp at high output resolutions; same frames and UVs.
-    std::vector<uint8_t> hd;
-    BuildAtlasHD(settings, hd, combat);
-    const auto fresh=aurora::texture::register_replacement(key,
-        {.bytes=hd,.width=kHdAtlasSize,.height=kHdAtlasSize,.mipCount=kHdAtlasMips,.gxFormat=GX_TF_RGBA8_PC,
-         .label="Sin modern button prompts (4x)"},
-        {.priority=100});
-    aurora::texture::unregister_replacement(registration);
-    registration=fresh;
-    hdPixels=std::move(hd);
-    pixels=std::move(candidate);
+    const auto raw=[](const std::vector<uint8_t>& bytes) {
+        // 4x atlas (1024x1024 + mips) so prompts stay sharp at high output resolutions; same frames and UVs.
+        return aurora::texture::RawTextureReplacement{.bytes=bytes,.width=kHdAtlasSize,.height=kHdAtlasSize,
+            .mipCount=kHdAtlasMips,.gxFormat=GX_TF_RGBA8_PC,.label="Sin modern button prompts (4x)"};
+    };
+    if (next!=generation) {
+        generation=next;
+        wiiStyle=settings.buttonPromptStyle == AimSettings::ButtonPromptStyle::Wii;
+        if (wiiStyle) {
+            if (registration.id == 0) return false;
+            aurora::texture::unregister_replacement(registration);
+            registration = {};
+            shown = -1;
+            for (int v = 0; v < 2; ++v) { atlas[v].reset(); hd[v].clear(); }
+            return true;
+        }
+        std::unique_ptr<Atlas> built[2];
+        for (int v = 0; v < 2; ++v) {
+            built[v] = std::make_unique<Atlas>();
+            BuildAtlas(settings, *built[v], v == 1);
+        }
+        const bool unchanged = registration.id != 0 && atlas[0] && atlas[1] &&
+                               *atlas[0] == *built[0] && *atlas[1] == *built[1];
+        if (!unchanged) {
+            std::vector<uint8_t> fresh[2];
+            for (int v = 0; v < 2; ++v) BuildAtlasHD(settings, fresh[v], v == 1);
+            const auto reg=aurora::texture::register_replacement(key, raw(fresh[want]), {.priority=100});
+            aurora::texture::unregister_replacement(registration);
+            registration=reg;
+            for (int v = 0; v < 2; ++v) { atlas[v] = std::move(built[v]); hd[v] = std::move(fresh[v]); }
+            shown = want;
+            return true;
+        }
+    }
+    if (want == shown) return false;
+    if (shown >= 0 && *atlas[want] == *atlas[shown]) { shown = want; return false; }
+    if (!aurora::texture::update_replacement(registration, raw(hd[want]))) return false;
+    shown = want;
     return true;
 }
 }

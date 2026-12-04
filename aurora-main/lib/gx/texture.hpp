@@ -30,7 +30,9 @@ struct TextureStats {
 const TextureStats& texture_stats() noexcept;
 
 namespace texture {
-constexpr uint64_t ContentCacheBudgetBytes = 128ull * 1024ull * 1024ull;
+// Most GX formats expand to RGBA8 (CMPR/I4 8x); 128 MB evicted a level's working set, so any
+// object-cache loss re-decoded textures on the producer thread.
+constexpr uint64_t ContentCacheBudgetBytes = 512ull * 1024ull * 1024ull;
 constexpr uint64_t ObjectCacheIdleFrames = 600;
 constexpr bool AsyncTextureReplacements = true;
 constexpr uint32_t ReplacementThumbnailDim = 64;
@@ -44,6 +46,8 @@ void invalidate_bindings() noexcept;
 void invalidate_sources() noexcept;
 uint64_t current_bind_generation() noexcept;
 void invalidate_replacement(uint64_t replacementId) noexcept;
+// Thread-safe: queues invalidate_replacement for the texture-cache owner thread.
+void request_replacement_invalidation(uint64_t replacementId) noexcept;
 void end_frame() noexcept;
 void shutdown() noexcept;
 

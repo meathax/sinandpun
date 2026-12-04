@@ -79,7 +79,12 @@ public:
     // full mapping behavior and only convert an unmapped address into a failure
     // result; they are deliberately not MemoryInline::Try*GuestScalar, which is
     // the translated-code fast path over the page table.
+    // Unmapped non-MMIO addresses fail silently first: falling through to Read32 ran ResolveRegion's
+    // crash dump (CPU state, hexdumps, SymInitialize stack trace) before throwing, for every probe.
     static bool TryRead32(uint32_t addr, uint32_t& value) noexcept {
+        if (!(addr >= 0xCC000000u && addr < 0xCE000000u) && !Contains(addr, sizeof(uint32_t))) {
+            return false;
+        }
         try {
             value = Read32(addr);
             return true;
@@ -89,6 +94,9 @@ public:
     }
 
     static bool TryWrite32(uint32_t addr, uint32_t value) noexcept {
+        if (!(addr >= 0xCC000000u && addr < 0xCE000000u) && !Contains(addr, sizeof(uint32_t))) {
+            return false;
+        }
         try {
             Write32(addr, value);
             return true;

@@ -105,6 +105,10 @@ static std::deque<PendingPipeline> g_pipelineQueue;
 static std::deque<PendingPipeline> g_backgroundPipelineQueue;
 static absl::flat_hash_set<PipelineRef> g_pendingPipelines;
 static std::atomic_bool g_gpuCachePrunePending = false;
+// Set once the startup queue drained (every seeded pipeline touched its Dawn blob). The prune itself
+// runs at shutdown: at drain time it held the blob-cache mutex (DELETE + VACUUM + WAL truncate) just as
+// gameplay started, and it dropped blobs of variants first used later in the session.
+static std::atomic_bool g_gpuCachePruneReady = false;
 
 static sqlite3* g_pipelineCacheDb = nullptr;
 static sqlite3_stmt* g_pipelineCacheLoadStmt = nullptr;
@@ -464,9 +468,8 @@ static void notify_pipeline_ready(bool queued, uint32_t pipelineCount) {
       Log.info("[pipe-log] queue drained at t={:.2f}s, created={}", pipe_log_seconds(),
                detail::resources().stats.createdPipelines);
     }
-    if (g_gpuCachePrunePending.exchange(false, std::memory_order_acq_rel)) {
-      // Prune GPU cache entries after fully loading the pipeline cache.
-      webgpu::cache_prune();
+    if (g_gpuCachePrunePending.load(std::memory_order_acquire)) {
+      g_gpuCachePruneReady.store(true, std::memory_order_release);
     }
   }
   g_pipelineReadyCv.notify_all();
@@ -1252,6 +1255,10 @@ void shutdown_pipeline_cache() {
   }
   gx::clear_shader_module_cache();
   g_hasPipelineThread = false;
+  if (g_gpuCachePrunePending.exchange(false, std::memory_order_acq_rel) &&
+      g_gpuCachePruneReady.exchange(false, std::memory_order_acq_rel)) {
+    webgpu::cache_prune();
+  }
 
   stop_pipeline_cache_writer();
   pipeline_cache_abort();

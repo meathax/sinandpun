@@ -1043,6 +1043,11 @@ uint64_t converted_upload_bytes(const gfx::ConvertedTexture& texture) noexcept {
     }
     total += mipBytes;
   }
+  // The material-map companion is created and uploaded together with its colour map.
+  if (texture.companion && !texture.companion->data.empty()) {
+    const uint64_t companion = converted_upload_bytes(*texture.companion);
+    total = companion > UINT64_MAX - total ? UINT64_MAX : total + companion;
+  }
   return total;
 }
 
@@ -1612,6 +1617,28 @@ ReplacementRegistration register_replacement(ReplacementKey key, RawTextureRepla
   erase_cache_locked(key);
   gx::clear_static_texture_cache();
   return registration;
+}
+
+bool update_replacement(const ReplacementRegistration& registration, RawTextureReplacement replacement) {
+  if (registration.id == 0 || replacement.bytes.empty() || replacement.width == 0 || replacement.height == 0 ||
+      replacement.mipCount == 0) {
+    return false;
+  }
+  {
+    std::lock_guard lk(s_registryMutex);
+    auto* entry = find_entry_locked(registration.key, registration.id);
+    if (entry == nullptr || entry->kind != EntryKind::Raw) {
+      return false;
+    }
+    entry->bytes = replacement.bytes;
+    entry->width = replacement.width;
+    entry->height = replacement.height;
+    entry->mipCount = replacement.mipCount;
+    entry->gxFormat = replacement.gxFormat;
+    erase_cache_locked(registration.key);
+  }
+  gx::texture::request_replacement_invalidation(registration.id);
+  return true;
 }
 
 void unregister_replacement(const ReplacementRegistration& registration) {
