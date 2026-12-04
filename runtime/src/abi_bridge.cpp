@@ -235,9 +235,25 @@ std::string ValidateGeneratedIndirectDispatchLocked() {
                     << " is not registered for profile '" << table->profileName << "'";
             return message.str();
         }
-        const auto& info = Registry()[winner->second];
-        if (info.kind == FunctionKind::Native || info.rawCpuInvoker != record.entry ||
-            NonvolatileFprGuardMaskFor(&info) != record.nonvolatileFprWriteMask ||
+        const auto* info = &Registry()[winner->second];
+        if (info->kind == FunctionKind::Native) {
+            // A native wrapper (REGISTER_NATIVE_WRAPPER_AS) wins the address but keeps its base translation in
+            // the generated table; BuildRawDispatchTableLocked puts the native record first. Validate the
+            // table record against that base translation instead.
+            const TranslatedFunctionInfo* base = nullptr;
+            for (const auto& entry : Registry()) {
+                if (entry.address == record.address && entry.kind != FunctionKind::Native &&
+                    entry.rawCpuInvoker == record.entry) {
+                    base = &entry;
+                    break;
+                }
+            }
+            if (base != nullptr) {
+                info = base;
+            }
+        }
+        if (info->kind == FunctionKind::Native || info->rawCpuInvoker != record.entry ||
+            NonvolatileFprGuardMaskFor(info) != record.nonvolatileFprWriteMask ||
             record.preserveNonvolatileGprs) {
             std::ostringstream message;
             message << "Stale generated indirect dispatch winner at 0x" << std::hex
