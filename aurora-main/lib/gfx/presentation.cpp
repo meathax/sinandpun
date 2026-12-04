@@ -1,3 +1,6 @@
+#include <cstdlib>
+#include <cstdio>
+#include <bit>
 #include "presentation.hpp"
 
 #include "render_worker.hpp"
@@ -56,8 +59,13 @@ std::atomic_bool g_producerPaced = true;
 
 // Uncapped retained-scene capture gating (see capture_allowed()).
 constexpr uint32_t kSceneCaptureMinCooldown = 30;
-constexpr uint32_t kSceneCaptureMaxCooldown = 240;
+constexpr uint32_t kSceneCaptureMaxCooldown = 120;
 constexpr uint32_t kSceneCaptureStableFrames = 240;
+// Capture is only dropped for a sustained shortfall: kSceneCaptureMissLimit missed retraces within the
+// last 64 guest frames. A single late frame (streaming, OS jitter) no longer halves the presented rate
+// for seconds, which read as a stutter of its own.
+constexpr int kSceneCaptureMissLimit = 3;
+std::atomic_uint64_t g_sceneCaptureMissHistory{0};
 std::atomic_bool g_sceneCaptureAllowed{true};
 std::atomic_uint32_t g_sceneCaptureCleanFrames{0};
 std::atomic_uint32_t g_sceneCaptureCooldownFrames{kSceneCaptureMinCooldown};
@@ -598,13 +606,23 @@ bool aurora_display_shows_interpolation() {
 
 void aurora_report_producer_paced(bool paced) {
   aurora::gfx::presentation::g_producerPaced.store(paced, std::memory_order_release);
-  // Retained-scene capture is optional work for the uncapped sub-frames. A frame that missed its
-  // retrace drops it so the next frames get a clean single render; re-enable only after a run of
-  // paced frames, and back off when a retry immediately misses again.
+  // Retained-scene capture is optional work for the uncapped sub-frames. A sustained run of missed
+  // retraces (kSceneCaptureMissLimit in 64 frames) drops it so the next frames get a clean single
+  // render; re-enable only after a run of paced frames, and back off when a retry misses again.
   using namespace aurora::gfx::presentation;
-  if (!paced) {
+  const uint64_t history = (g_sceneCaptureMissHistory.load(std::memory_order_relaxed) << 1) | (paced ? 0u : 1u);
+  g_sceneCaptureMissHistory.store(history, std::memory_order_relaxed);
+  if (!paced && g_sceneCaptureAllowed.load(std::memory_order_acquire) &&
+      std::popcount(history) < kSceneCaptureMissLimit) {
+    // Isolated miss while capturing: keep capturing, but restart the stability count.
+    g_sceneCaptureCleanFrames.store(0, std::memory_order_release);
+  } else if (!paced) {
     g_sceneCaptureCleanFrames.store(0, std::memory_order_release);
     if (g_sceneCaptureAllowed.exchange(false, std::memory_order_acq_rel)) {
+      g_sceneCaptureMissHistory.store(0, std::memory_order_relaxed);
+      if (std::getenv("SIN_GX_SLOW_LOG") != nullptr)
+        std::fprintf(stderr, "[capture-off] cooldown=%u\n",
+                     std::min(g_sceneCaptureCooldownFrames.load() * 2, kSceneCaptureMaxCooldown));
       const uint32_t next = std::min(
           g_sceneCaptureCooldownFrames.load(std::memory_order_acquire) * 2, kSceneCaptureMaxCooldown);
       g_sceneCaptureCooldownFrames.store(next, std::memory_order_release);
@@ -614,6 +632,7 @@ void aurora_report_producer_paced(bool paced) {
         g_sceneCaptureCooldownFrames.load(std::memory_order_acquire)) {
       g_sceneCaptureAllowed.store(true, std::memory_order_release);
       g_sceneCaptureCleanFrames.store(0, std::memory_order_release);
+      g_sceneCaptureMissHistory.store(0, std::memory_order_relaxed);
     }
   } else if (g_sceneCaptureCleanFrames.fetch_add(1, std::memory_order_acq_rel) + 1 >=
              kSceneCaptureStableFrames) {
