@@ -71,6 +71,17 @@ TextureHandle new_dynamic_texture_2d(uint32_t width, uint32_t height, uint32_t m
 TextureHandle new_render_texture(uint32_t width, uint32_t height, u32 gxFormat, const char* label) noexcept;
 TextureHandle new_conv_texture(uint32_t width, uint32_t height, u32 gxFormat, const char* label) noexcept;
 void write_texture(TextureRef& ref, ArrayRef<uint8_t> data) noexcept;
+// Incremental upload of pre-converted (replacement) texture data across frames.
+struct ChunkedUploadCursor {
+  uint32_t mip = 0;
+  uint32_t row = 0;    // block row within mip
+  uint64_t offset = 0; // byte offset of current mip in data
+  bool started = false;
+};
+// Writes up to ~byteBudget bytes (at least one block row) and deducts them from byteBudget.
+// Returns true once every mip is written.
+bool write_texture_chunk(TextureRef& ref, ArrayRef<uint8_t> data, ChunkedUploadCursor& cursor,
+                         uint64_t& byteBudget) noexcept;
 }; // namespace aurora::gfx
 
 struct GXTexObj_ {

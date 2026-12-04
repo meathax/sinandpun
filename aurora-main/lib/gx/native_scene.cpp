@@ -51,7 +51,72 @@ std::vector<Draw> previous, current, recycled;
 std::unordered_map<HashType, std::vector<size_t>> history;
 // A merged draw has one immutable matrix palette and attribute-array state.
 // Cache indexed vertices only within that draw, across its primitive chunks.
-absl::flat_hash_map<uint64_t, uint32_t> vertexCache;
+// Open addressing, generation-tagged: reset is O(1) instead of a walk over the whole (largest-draw sized)
+// table once per draw. Same lookups and values as a map keyed by vertexKey.
+class VertexCache {
+public:
+  void reset() {
+    if (++m_generation == 0) {
+      for (auto& slot : m_slots)
+        slot.generation = 0;
+      m_generation = 1;
+    }
+    m_used = 0;
+  }
+  const uint32_t* find(uint64_t key) const {
+    for (size_t index = hash(key) & m_mask;; index = (index + 1) & m_mask) {
+      const Slot& slot = m_slots[index];
+      if (slot.generation != m_generation)
+        return nullptr;
+      if (slot.key == key)
+        return &slot.value;
+    }
+  }
+  // Caller checked find() first, so the key is absent.
+  void insert(uint64_t key, uint32_t value) {
+    if ((m_used + 1) * 2 > m_slots.size())
+      grow();
+    place(key, value);
+    ++m_used;
+  }
+
+private:
+  struct Slot {
+    uint64_t key = 0;
+    uint32_t generation = 0, value = 0;
+  };
+  static uint64_t hash(uint64_t h) {
+    h ^= h >> 33;
+    h *= 0xff51afd7ed558ccdull;
+    h ^= h >> 33;
+    h *= 0xc4ceb9fe1a85ec53ull;
+    h ^= h >> 33;
+    return h;
+  }
+  void place(uint64_t key, uint32_t value) {
+    for (size_t index = hash(key) & m_mask;; index = (index + 1) & m_mask) {
+      Slot& slot = m_slots[index];
+      if (slot.generation != m_generation) {
+        slot = {key, m_generation, value};
+        return;
+      }
+    }
+  }
+  void grow() {
+    std::vector<Slot> old = std::move(m_slots);
+    const uint32_t oldGeneration = m_generation;
+    m_slots.assign(old.size() * 2, Slot{});
+    m_mask = m_slots.size() - 1;
+    m_generation = 1;
+    for (const Slot& slot : old)
+      if (slot.generation == oldGeneration)
+        place(slot.key, slot.value);
+  }
+  std::vector<Slot> m_slots = std::vector<Slot>(4096);
+  size_t m_mask = 4095, m_used = 0;
+  uint32_t m_generation = 1;
+};
+VertexCache vertexCache;
 struct VelocityDraw {
   std::vector<std::array<float,4>> clip;
   std::vector<std::array<float,4>> prior;
@@ -157,9 +222,6 @@ struct Join {
   HashType camera;
   std::array<int64_t, 3> xyz;
   bool operator==(const Join&) const = default;
-};
-struct JoinHash {
-  size_t operator()(const Join& j) const { return xxh3_hash_s(j.xyz.data(), sizeof(j.xyz), j.camera); }
 };
 // World positions of the chunk record_ray_trace_geometry just decoded (FIFO thread only). Valid only for
 // the same vertex pointer, count and shader config, and only when every vertex decoded.
@@ -288,19 +350,36 @@ bool capture_scene_vertices(Draw& draw, const ShaderConfig& config, const uint8_
   const bool decodedChunk = g_decoded.valid && g_decoded.vertices == vertices && g_decoded.count == count &&
                             g_decoded.config == &config && g_decodedPositions && g_decodedPositions->size() >= count;
 
+  // Active texcoord attributes (offset, byte size), resolved once per chunk instead of per vertex.
+  struct TexBytes {
+    uint32_t offset, bytes;
+  };
+  std::array<TexBytes, GX_VA_TEX7 - GX_VA_TEX0 + 1> texAttrs;
+  unsigned texCount = 0;
+  for (unsigned t = GX_VA_TEX0; t <= GX_VA_TEX7; ++t) {
+    const auto& a = config.attrs[t];
+    if (a.attrType == GX_NONE)
+      continue;
+    const unsigned bytes = a.attrType == GX_INDEX8    ? 1
+                           : a.attrType == GX_INDEX16 ? 2
+                                                      : a.cnt * (a.compType == GX_F32                           ? 4
+                                                                 : a.compType == GX_S16 || a.compType == GX_U16 ? 2
+                                                                                                                : 1);
+    texAttrs[texCount++] = {static_cast<uint32_t>(a.offset), bytes};
+  }
   for (uint32_t i = 0; i < count; ++i) {
     const uint8_t* vertex = vertices + size_t(i) * config.vtxStride;
-    for (unsigned t = GX_VA_TEX0; t <= GX_VA_TEX7; ++t) {
-      const auto& a = config.attrs[t];
-      if (a.attrType == GX_NONE)
-        continue;
-      const unsigned bytes = a.attrType == GX_INDEX8    ? 1
-                             : a.attrType == GX_INDEX16 ? 2
-                                                        : a.cnt * (a.compType == GX_F32                           ? 4
-                                                                   : a.compType == GX_S16 || a.compType == GX_U16 ? 2
-                                                                                                                  : 1);
+    for (unsigned t = 0; t < texCount; ++t) {
+      // Same value as memcpy of `bytes` bytes into a zeroed little-endian u64 (fixed-size loads inline).
+      const uint8_t* src = vertex + texAttrs[t].offset;
       uint64_t topology = 0;
-      std::memcpy(&topology, vertex + a.offset, bytes);
+      switch (texAttrs[t].bytes) {
+      case 1: topology = src[0]; break;
+      case 2: { uint16_t v; std::memcpy(&v, src, 2); topology = v; break; }
+      case 4: { uint32_t v; std::memcpy(&v, src, 4); topology = v; break; }
+      case 8: std::memcpy(&topology, src, 8); break;
+      default: std::memcpy(&topology, src, std::min<uint32_t>(texAttrs[t].bytes, 8)); break;
+      }
       draw.topology = (draw.topology ^ topology) * 1099511628211ull;
     }
     uint32_t matrix = g_gxState.currentPnMtx;
@@ -317,10 +396,10 @@ bool capture_scene_vertices(Draw& draw, const ShaderConfig& config, const uint8_
                               ? 0
                               : scalar_bits(vertex + nrmAttr.offset, nrmAttr.attrType == GX_INDEX8 ? 1 : 2, false);
       vertexKey = (uint64_t(matrix) << 32) | (uint64_t(pi) << 16) | ni;
-      if (const auto found = vertexCache.find(vertexKey); found != vertexCache.end()) {
+      if (const uint32_t* found = vertexCache.find(vertexKey)) {
         for (unsigned r = 0; r < 3; ++r)
-          draw.center[r] += draw.pose[found->second].pos[r];
-        draw.vertexPoses.push_back(found->second);
+          draw.center[r] += draw.pose[*found].pos[r];
+        draw.vertexPoses.push_back(*found);
         continue;
       }
     }
@@ -359,7 +438,7 @@ bool capture_scene_vertices(Draw& draw, const ShaderConfig& config, const uint8_
       draw.center[r] += pose.pos[r];
     const uint32_t poseIndex = static_cast<uint32_t>(draw.pose.size());
     if (cacheable)
-      vertexCache.emplace(vertexKey, poseIndex);
+      vertexCache.insert(vertexKey, poseIndex);
     draw.vertexPoses.push_back(poseIndex);
     draw.pose.push_back(pose);
   }
@@ -758,7 +837,7 @@ NativeSceneDraw* record_native_scene(const ShaderConfig& config, GXPrimitive pri
   }
   Draw draw;
   draw.translucent = translucent;
-  vertexCache.erase(vertexCache.begin(), vertexCache.end());
+  vertexCache.reset();
   if (!recycled.empty()) {
     draw.pose = std::move(recycled.back().pose);
     draw.vertexPoses = std::move(recycled.back().vertexPoses);
@@ -884,33 +963,91 @@ bool seal_native_scene() noexcept {
       draw.matched = true;
     }
   }
+  const auto tMatch = std::chrono::steady_clock::now();
   struct Owner {
     size_t draw, vertex;
   };
-  static absl::flat_hash_map<Join, uint32_t, JoinHash> joins;
+  // Position welding table: open addressing with 16-byte slots (64-bit key hash, owner index), tagged with a
+  // per-seal generation so it is never cleared. The full key is checked against the owner's own pose, so a
+  // hash collision can never weld two different positions. Same result as a map keyed by Join.
+  struct JoinSlot {
+    uint64_t hash;
+    uint32_t generation, owner;
+  };
+  static std::vector<JoinSlot> joinSlots;
+  static uint32_t joinGeneration = 0;
   static std::vector<Owner> owners;
-  // Abseil clear() frees backing arrays larger than 127 buckets. Range erase
-  // keeps this multi-megabyte table resident instead of faulting it each frame.
-  joins.erase(joins.begin(), joins.end());
   owners.clear();
   size_t totalPoses = 0, totalVertices = 0;
   for (const auto& d : current) {
     totalPoses += d.pose.size();
     totalVertices += d.vertexPoses.size();
   }
-  joins.reserve(totalPoses);
   owners.reserve(totalPoses);
+  {
+    size_t capacity = 1024;
+    while (capacity < totalPoses * 2)
+      capacity <<= 1;
+    if (joinSlots.size() < capacity) {
+      joinSlots.assign(capacity, JoinSlot{0, 0, 0});
+      joinGeneration = 0;
+    }
+    if (++joinGeneration == 0) {
+      for (auto& slot : joinSlots)
+        slot.generation = 0;
+      joinGeneration = 1;
+    }
+  }
+  const size_t joinMask = joinSlots.size() - 1;
   auto joinKey = [](const Draw& draw, const Pose& pose) {
     Join j{draw.camera, {}};
     for (unsigned r = 0; r < 3; ++r)
       j.xyz[r] = scene_coordinate(pose.pos[r]);
     return j;
   };
+  auto joinHash = [](const Join& j) {
+    auto mix = [](uint64_t h) {
+      h ^= h >> 33;
+      h *= 0xff51afd7ed558ccdull;
+      h ^= h >> 33;
+      h *= 0xc4ceb9fe1a85ec53ull;
+      h ^= h >> 33;
+      return h;
+    };
+    uint64_t h = mix(static_cast<uint64_t>(j.camera) ^ 0x9e3779b97f4a7c15ull);
+    for (unsigned r = 0; r < 3; ++r)
+      h = mix(h ^ (static_cast<uint64_t>(j.xyz[r]) + 0x9e3779b97f4a7c15ull * (r + 1)));
+    return h;
+  };
+  // Returns {owner index, inserted}.
+  auto joinEmplace = [&](const Join& key, uint64_t h, uint32_t ownerIndex) -> std::pair<uint32_t, bool> {
+    for (size_t index = h & joinMask;; index = (index + 1) & joinMask) {
+      JoinSlot& slot = joinSlots[index];
+      if (slot.generation != joinGeneration) {
+        slot = {h, joinGeneration, ownerIndex};
+        return {ownerIndex, true};
+      }
+      if (slot.hash == h) {
+        const auto& owner = owners[slot.owner];
+        if (joinKey(current[owner.draw], current[owner.draw].pose[owner.vertex]) == key)
+          return {slot.owner, false};
+      }
+    }
+  };
   // Prefer an established history over a newly visible material piece. Normal
   // discontinuities are intentional at hard edges, so only position is shared.
   for (size_t d = 0; d < current.size(); ++d) {
     current[d].joins.resize(current[d].pose.size());
-    for (size_t v = 0; v < current[d].pose.size(); ++v) {
+    // The slot loads miss cache; hash a few poses ahead and prefetch their slots.
+    constexpr size_t kPrefetch = 8;
+    const size_t poseCount = current[d].pose.size();
+    const bool weldable = !current[d].translucent;
+    if (weldable)
+      for (size_t p = 0; p < std::min(kPrefetch, poseCount); ++p)
+        __builtin_prefetch(&joinSlots[joinHash(joinKey(current[d], current[d].pose[p])) & joinMask]);
+    for (size_t v = 0; v < poseCount; ++v) {
+      if (weldable && v + kPrefetch < poseCount)
+        __builtin_prefetch(&joinSlots[joinHash(joinKey(current[d], current[d].pose[v + kPrefetch])) & joinMask]);
       // Coincident translucent vertices can belong to independent particles
       // and layers. Never inherit another layer's previous position.
       if (current[d].translucent) {
@@ -919,14 +1056,15 @@ bool seal_native_scene() noexcept {
         continue;
       }
       const auto key = joinKey(current[d], current[d].pose[v]);
-      auto [it, inserted] = joins.emplace(key, static_cast<uint32_t>(owners.size()));
+      const auto [joined, inserted] = joinEmplace(key, joinHash(key), static_cast<uint32_t>(owners.size()));
       if (inserted)
         owners.push_back({d, v});
-      else if (current[d].matched && !current[owners[it->second].draw].matched)
-        owners[it->second] = {d, v};
-      current[d].joins[v] = it->second;
+      else if (current[d].matched && !current[owners[joined].draw].matched)
+        owners[joined] = {d, v};
+      current[d].joins[v] = joined;
     }
   }
+  const auto tJoin = std::chrono::steady_clock::now();
   size_t matched = 0, welded = 0, translucent = 0, translucentMatched = 0;
   static size_t shapeRejectedTotal = 0;
   shapeRejectedTotal += shapeRejected;
@@ -978,10 +1116,9 @@ bool seal_native_scene() noexcept {
       welded += &draw != &canonical || v != owner.vertex;
     }
   }
-  static std::vector<uint32_t> upload;
+  const auto tPack = std::chrono::steady_clock::now();
   const size_t stride = (velocity ? sizeof(VelocityPair) : sizeof(ScenePosePair)) / sizeof(uint32_t);
   const size_t words = vertices + packed.size() * stride;
-  upload.resize(words);
   const auto storage = gfx::reserve_scene_storage(words * sizeof(uint32_t));
   if (!storage.size) {
     previous.clear();
@@ -989,6 +1126,8 @@ bool seal_native_scene() noexcept {
     return false;
   }
   const uint32_t recordBase = storage.offset / 4 + static_cast<uint32_t>(vertices);
+  // Written straight into the frame's scene storage (no intermediate copy).
+  auto* const upload = reinterpret_cast<uint32_t*>(gfx::scene_storage_data(storage));
   size_t cursor = 0;
   for (auto& draw : current) {
     draw.output->velocity = velocity;
@@ -996,9 +1135,20 @@ bool seal_native_scene() noexcept {
     for (uint32_t pose : draw.vertexPoses)
       upload[cursor++] = recordBase + draw.joins[pose] * stride;
   }
-  if (velocity) std::memcpy(upload.data()+vertices, motionPairs.data(), motionPairs.size()*sizeof(VelocityPair));
-  else std::memcpy(upload.data() + vertices, packed.data(), packed.size() * sizeof(ScenePosePair));
-  std::memcpy(gfx::scene_storage_data(storage), upload.data(), words * sizeof(uint32_t));
+  if (velocity) std::memcpy(upload + vertices, motionPairs.data(), motionPairs.size() * sizeof(VelocityPair));
+  else std::memcpy(upload + vertices, packed.data(), packed.size() * sizeof(ScenePosePair));
+  if (profileCapture) {
+    static double phase[4] = {};
+    static uint64_t phaseFrames = 0;
+    const auto tEnd = std::chrono::steady_clock::now();
+    auto ms = [](auto a, auto b) { return std::chrono::duration<double, std::milli>(b - a).count(); };
+    phase[0] += ms(started, tMatch); phase[1] += ms(tMatch, tJoin); phase[2] += ms(tJoin, tPack); phase[3] += ms(tPack, tEnd);
+    if (++phaseFrames % 60 == 0) {
+      std::fprintf(stderr, "[native-scene-phase] avg_ms match=%.3f join=%.3f pack=%.3f upload=%.3f words=%zu\n",
+                   phase[0] / 60, phase[1] / 60, phase[2] / 60, phase[3] / 60, words);
+      for (auto& v : phase) v = 0;
+    }
+  }
   static uint64_t frames = 0;
   if (++frames % 60 == 0)
     std::fprintf(stderr,

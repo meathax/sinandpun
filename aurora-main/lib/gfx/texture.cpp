@@ -362,6 +362,60 @@ void write_texture(TextureRef& ref, ArrayRef<uint8_t> data) noexcept {
   }
 }
 
+bool write_texture_chunk(TextureRef& ref, ArrayRef<uint8_t> data, ChunkedUploadCursor& cursor,
+                         uint64_t& byteBudget) noexcept {
+  ZoneScoped;
+  if (!cursor.started) {
+    update_average_color(ref, data);
+    cursor.started = true;
+  }
+  const auto info = format_info(ref.format);
+  uint64_t written = 0;
+  while (cursor.mip < ref.mipCount) {
+    const wgpu::Extent3D mipSize{
+        .width = std::max(ref.size.width >> cursor.mip, 1u),
+        .height = std::max(ref.size.height >> cursor.mip, 1u),
+        .depthOrArrayLayers = 1,
+    };
+    const auto physicalSize = physical_size(mipSize, info);
+    const uint32_t widthBlocks = physicalSize.width / info.blockWidth;
+    const uint32_t heightBlocks = physicalSize.height / info.blockHeight;
+    const uint32_t bytesPerRow = widthBlocks * info.blockSize;
+    const uint64_t mipBytes = uint64_t(bytesPerRow) * heightBlocks;
+    CHECK(cursor.offset + mipBytes <= data.size(), "write_texture_chunk: expected at least {} bytes, got {}",
+          cursor.offset + mipBytes, data.size());
+    if (written != 0 && written >= byteBudget) {
+      byteBudget = 0;
+      return false;
+    }
+    const uint64_t remainingBudget = written >= byteBudget ? 0 : byteBudget - written;
+    uint32_t rows = std::max<uint32_t>(1u, static_cast<uint32_t>(remainingBudget / AURORA_ALIGN(bytesPerRow, 256)));
+    rows = std::min(rows, heightBlocks - cursor.row);
+    const wgpu::TexelCopyTextureInfo dstView{
+        .texture = ref.texture,
+        .mipLevel = cursor.mip,
+        .origin = {0, cursor.row * info.blockHeight, 0},
+    };
+    const wgpu::Extent3D copySize{physicalSize.width, rows * info.blockHeight, 1};
+    const uint8_t* src = data.data() + cursor.offset + uint64_t(cursor.row) * bytesPerRow;
+    if constexpr (UseTextureBuffer) {
+      queue_texture_upload_data(src, bytesPerRow, rows, dstView, copySize);
+    } else {
+      const wgpu::TexelCopyBufferLayout dataLayout{.bytesPerRow = bytesPerRow, .rowsPerImage = rows};
+      g_queue.WriteTexture(&dstView, src, uint64_t(bytesPerRow) * rows, &dataLayout, &copySize);
+    }
+    written += uint64_t(bytesPerRow) * rows;
+    cursor.row += rows;
+    if (cursor.row >= heightBlocks) {
+      cursor.offset += mipBytes;
+      cursor.row = 0;
+      ++cursor.mip;
+    }
+  }
+  byteBudget = written >= byteBudget ? 0 : byteBudget - written;
+  return true;
+}
+
 wgpu::SamplerDescriptor TextureBind::get_descriptor() const noexcept {
   auto [minFilter, mipFilter] = wgpu_filter_mode(texObj.min_filter());
   auto [magFilter, _] = wgpu_filter_mode(texObj.mag_filter());

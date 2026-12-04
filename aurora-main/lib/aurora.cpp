@@ -1,3 +1,4 @@
+#include <chrono>
 #include "gx/native_scene.hpp"
 #include <aurora/aurora.h>
 #include <aurora/time.hpp>
@@ -689,11 +690,29 @@ bool g_endFrameFlushed = false;
 void end_frame_gx_flush() noexcept {
 #ifdef AURORA_ENABLE_GX
   if (g_endFrameFlushed) return;
+  // SIN_GX_SLOW_LOG: name the step when the frame-end flush is slow.
+  static const bool slowLog = [] {
+    const char* v = std::getenv("SIN_GX_SLOW_LOG");
+    return v && *v && *v != '0';
+  }();
+  using SlowClock = std::chrono::steady_clock;
+  const auto t0 = slowLog ? SlowClock::now() : SlowClock::time_point{};
   gx::flush_texture_destructions();
+  const auto t1 = slowLog ? SlowClock::now() : SlowClock::time_point{};
   gx::fifo::drain();
+  const auto t2 = slowLog ? SlowClock::now() : SlowClock::time_point{};
   gx::fifo::end_frame();
+  const auto t3 = slowLog ? SlowClock::now() : SlowClock::time_point{};
   gx::texture::end_frame();
+  const auto t4 = slowLog ? SlowClock::now() : SlowClock::time_point{};
   gfx::finish();
+  if (slowLog) {
+    const auto t5 = SlowClock::now();
+    const auto ms = [](auto a, auto b) { return std::chrono::duration<double, std::milli>(b - a).count(); };
+    if (ms(t0, t5) > 8.0)
+      std::fprintf(stderr, "[flush-slow] total=%.1fms texdestroy=%.1f drain=%.1f fifo_end=%.1f tex_end=%.1f finish=%.1f\n",
+                   ms(t0, t5), ms(t0, t1), ms(t1, t2), ms(t2, t3), ms(t3, t4), ms(t4, t5));
+  }
   g_endFrameFlushed = true;
 #endif
 }

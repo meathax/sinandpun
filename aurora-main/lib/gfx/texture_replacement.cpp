@@ -148,6 +148,18 @@ std::deque<LoadJob> s_highPriorityJobs;
 std::deque<LoadJob> s_lowPriorityJobs;
 std::deque<LoadCompletion> s_workerCompletions;
 std::vector<LoadCompletion> s_readyPublishes;
+// Large full-tier replacements are uploaded in row chunks over several frames (producer thread only)
+// and published only once fully resident, so a 4096x4096 RGBA upload cannot stall one frame for 25-40 ms.
+struct ActiveUpload {
+  LoadCompletion completion;
+  gfx::TextureHandle handle;
+  gfx::ChunkedUploadCursor cursor;
+  uint64_t bytes = 0;
+};
+std::vector<ActiveUpload> s_activeUploads;
+constexpr uint64_t kChunkedUploadThreshold = 8ull << 20;
+constexpr uint64_t kChunkedUploadFrameBudget = 6ull << 20;
+constexpr size_t kMaxActiveUploads = 2;
 std::unordered_map<uint64_t, uint64_t> s_pendingFullLoads;
 std::unordered_set<uint64_t> s_pendingThumbnailLoads;
 std::vector<thread::Thread> s_workers;
@@ -919,6 +931,7 @@ void stop_worker_pool() {
     s_workersPaused = false;
   }
   s_readyPublishes.clear();
+  s_activeUploads.clear();
 }
 
 void queue_full_load(const EntryLoadSnapshot& entry) {
@@ -998,7 +1011,8 @@ std::string entry_path_for_log(const ReplacementEntry& entry) {
 }
 
 gfx::TextureHandle create_converted_texture_handle(const EntryLoadSnapshot& entry,
-                                                   const gfx::ConvertedTexture& replacement) noexcept {
+                                                   const gfx::ConvertedTexture& replacement,
+                                                   bool writeData = true) noexcept {
   const auto label = entry.label.empty() ? fmt::format("TextureReplacement {}", entry.id) : entry.label;
   const wgpu::Extent3D size{
       .width = replacement.width,
@@ -1026,7 +1040,8 @@ gfx::TextureHandle create_converted_texture_handle(const EntryLoadSnapshot& entr
   auto handle = std::make_shared<gfx::TextureRef>(std::move(texture), std::move(textureView), wgpu::TextureView{}, size,
                                                   replacement.format, replacement.mips, gfx::InvalidTextureFormat);
   handle->isReplacement = true;
-  aurora::gfx::write_texture(*handle, replacement.data);
+  if (writeData)
+    aurora::gfx::write_texture(*handle, replacement.data);
   if (replacement.companion && !replacement.companion->data.empty())
     handle->materialMap = create_converted_texture_handle(entry, *replacement.companion);
   return handle;
@@ -1804,6 +1819,61 @@ StreamingStats process_streaming() noexcept {
   }
 
   StreamingStats stats;
+  const auto publish_handle = [&](LoadCompletion& completion, const gfx::TextureHandle& handle, uint64_t bytes) {
+    bool published = false;
+    {
+      std::lock_guard lock{s_registryMutex};
+      const auto* entry = find_selected_entry_locked(completion.entry.key);
+      if (entry != nullptr && entry->id == completion.entry.id) {
+        cache_replacement_locked(completion.entry.key, completion.entry.id, handle, Tier::Full);
+        s_failedIds.erase(completion.entry.id);
+        published = true;
+      }
+    }
+    finish_full_load(completion.entry.id);
+    if (!published) {
+      return;
+    }
+    gx::texture::invalidate_replacement(completion.entry.id);
+    gx::texture::invalidate_bindings();
+    ++stats.publishes;
+    stats.publishBytes += bytes;
+  };
+  const auto still_selected = [](const LoadCompletion& completion) {
+    std::lock_guard lock{s_registryMutex};
+    const auto* entry = find_selected_entry_locked(completion.entry.key);
+    return entry != nullptr && entry->id == completion.entry.id;
+  };
+  const auto pump_active_uploads = [&](uint64_t& budget) {
+    const auto pumpStart = std::chrono::steady_clock::now();
+    struct PumpLog {
+      std::chrono::steady_clock::time_point start;
+      uint64_t budgetIn;
+      uint64_t& budget;
+      ~PumpLog() {
+        static const bool on = std::getenv("SIN_GX_SLOW_LOG") != nullptr;
+        if (!on || budgetIn == budget) return;
+        const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+        if (ms > 2.0)
+          std::fprintf(stderr, "[hd-chunk-slow] bytes=%llu took %.1fms\n",
+                       static_cast<unsigned long long>(budgetIn - budget), ms);
+      }
+    } pumpLog{pumpStart, budget, budget};
+    for (auto it = s_activeUploads.begin(); it != s_activeUploads.end() && budget != 0;) {
+      if (!still_selected(it->completion)) {
+        finish_full_load(it->completion.entry.id);
+        it = s_activeUploads.erase(it);
+        continue;
+      }
+      if (!gfx::write_texture_chunk(*it->handle, it->completion.texture->data, it->cursor, budget)) {
+        break;
+      }
+      publish_handle(it->completion, it->handle, it->bytes);
+      it = s_activeUploads.erase(it);
+    }
+  };
+  uint64_t chunkBudget = kChunkedUploadFrameBudget;
+  pump_active_uploads(chunkBudget);
   std::vector<LoadCompletion> deferred;
   // Publishing a full replacement creates a GPU texture and uploads it on this (producer) thread.
   // A byte budget alone still allows a dozen uploads in one frame; bound the time as well so a
@@ -1831,33 +1901,51 @@ StreamingStats process_streaming() noexcept {
     }
 
     const uint64_t bytes = converted_upload_bytes(*completion.texture);
+    static const bool chunked = [] {
+      const char* v = std::getenv("SIN_HD_CHUNKED_UPLOAD");
+      return !(v && *v == '0');
+    }();
+    if (chunked && bytes >= kChunkedUploadThreshold) {
+      if (s_activeUploads.size() >= kMaxActiveUploads) {
+        deferred.push_back(std::move(completion));
+        continue;
+      }
+      const auto createStart = std::chrono::steady_clock::now();
+      auto handle = create_converted_texture_handle(completion.entry, *completion.texture, false);
+      if (std::getenv("SIN_GX_SLOW_LOG") != nullptr) {
+        const double ms =
+            std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - createStart).count();
+        if (ms > 2.0)
+          std::fprintf(stderr, "[hd-create-slow] %ux%u mips=%u bytes=%llu took %.1fms\n", completion.texture->width,
+                       completion.texture->height, completion.texture->mips, static_cast<unsigned long long>(bytes), ms);
+      }
+      s_activeUploads.push_back(ActiveUpload{std::move(completion), std::move(handle), {}, bytes});
+      continue;
+    }
     if (!publish_fits_budget(stats.publishes, stats.publishBytes, bytes)) {
       deferred.push_back(std::move(completion));
       continue;
     }
 
+    static const bool slowLog = [] {
+      const char* v = std::getenv("SIN_GX_SLOW_LOG");
+      return v && *v && *v != '0';
+    }();
+    const auto createStart = std::chrono::steady_clock::now();
     auto handle = create_converted_texture_handle(completion.entry, *completion.texture);
-    bool published = false;
-    {
-      std::lock_guard lock{s_registryMutex};
-      const auto* entry = find_selected_entry_locked(completion.entry.key);
-      if (entry != nullptr && entry->id == completion.entry.id) {
-        cache_replacement_locked(completion.entry.key, completion.entry.id, handle, Tier::Full);
-        s_failedIds.erase(completion.entry.id);
-        published = true;
-      }
+    if (slowLog) {
+      const double ms =
+          std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - createStart).count();
+      if (ms > 4.0)
+        std::fprintf(stderr, "[hd-publish-slow] %ux%u mips=%u fmt=%u bytes=%llu companion=%d took %.1fms\n",
+                     completion.texture->width, completion.texture->height, completion.texture->mips,
+                     static_cast<unsigned>(completion.texture->format), static_cast<unsigned long long>(bytes),
+                     completion.texture->companion ? 1 : 0, ms);
     }
-    finish_full_load(completion.entry.id);
-    if (!published) {
-      continue;
-    }
-
-    gx::texture::invalidate_replacement(completion.entry.id);
-    gx::texture::invalidate_bindings();
-    ++stats.publishes;
-    stats.publishBytes += bytes;
+    publish_handle(completion, handle, bytes);
   }
   s_readyPublishes = std::move(deferred);
+  pump_active_uploads(chunkBudget);
   stats.pendingLoads = pending_full_load_count();
   return stats;
 }
