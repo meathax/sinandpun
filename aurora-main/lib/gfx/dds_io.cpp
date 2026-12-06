@@ -356,11 +356,44 @@ std::optional<ConvertedTexture> parse_dds_bytes(ArrayRef<uint8_t> bytes) noexcep
 }
 
 std::optional<ConvertedTexture> load_dds_file(const std::filesystem::path& path) noexcept {
-  const auto bytes = io::read_file(path);
-  if (!bytes.has_value()) {
+  constexpr size_t MaxHeaderSize = sizeof(uint32_t) + sizeof(DDSHeader) + sizeof(DDSHeaderDX10);
+  auto file = io::open_file(path, "rb");
+  if (!file) {
     return std::nullopt;
   }
-  return parse_dds_bytes(*bytes);
+  const Sint64 end = SDL_GetIOSize(file.get());
+  if (end <= 0 || static_cast<uint64_t>(end) > SIZE_MAX) {
+    return std::nullopt;
+  }
+  const size_t fileSize = static_cast<size_t>(end);
+  std::array<uint8_t, MaxHeaderSize> headerBytes{};
+  const size_t headerSize = std::min(fileSize, headerBytes.size());
+  if (!io::read_at(file.get(), 0, headerBytes.data(), headerSize)) {
+    return std::nullopt;
+  }
+
+  const auto dds = parse_dds_header({headerBytes.data(), headerSize});
+  if (!dds.has_value()) {
+    return std::nullopt;
+  }
+
+  const auto expectedSize = calc_texture_size(dds->format, dds->width, dds->height, dds->mips);
+  if (expectedSize == 0 || expectedSize > SIZE_MAX || dds->dataOffset > fileSize ||
+      static_cast<size_t>(expectedSize) > fileSize - dds->dataOffset) {
+    return std::nullopt;
+  }
+
+  ByteBuffer data{static_cast<size_t>(expectedSize)};
+  if (!io::read_at(file.get(), dds->dataOffset, data.data(), data.size())) {
+    return std::nullopt;
+  }
+  return ConvertedTexture{
+      .format = dds->format,
+      .width = dds->width,
+      .height = dds->height,
+      .mips = dds->mips,
+      .data = std::move(data),
+  };
 }
 
 std::optional<MipTail> parse_dds_mip_tail(ArrayRef<uint8_t> bytes, uint32_t maxDimension) noexcept {

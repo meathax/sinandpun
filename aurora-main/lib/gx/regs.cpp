@@ -5,6 +5,10 @@
 
 #include <bit>
 #include <cmath>
+#include <cstring>
+#if defined(__SSSE3__)
+#include <tmmintrin.h>
+#endif
 
 namespace aurora::gx::fifo {
 namespace {
@@ -1088,9 +1092,84 @@ static bool is_xf_matrix_addr(u32 addr) noexcept {
   return addr < 0x0F0 || (addr >= 0x400 && addr < 0x45A) || (addr >= 0x500 && addr < 0x5F0);
 }
 
+// Fast 12-word (Mat3x4) upload with SIMD byte-swap and change detection.
+static bool store_xf_mat3x4_fast(Mat3x4<float>& dst, const u8* src, std::endian e) noexcept {
+#if defined(__SSSE3__)
+  const __m128i bswap = _mm_setr_epi8(3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8, 15, 14, 13, 12);
+  __m128i s0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(src + 0));
+  __m128i s1 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(src + 16));
+  __m128i s2 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(src + 32));
+  if (e == std::endian::big) {
+    s0 = _mm_shuffle_epi8(s0, bswap);
+    s1 = _mm_shuffle_epi8(s1, bswap);
+    s2 = _mm_shuffle_epi8(s2, bswap);
+  }
+  auto* dstPtr = reinterpret_cast<__m128i*>(&dst);
+  const __m128i d0 = _mm_loadu_si128(dstPtr + 0);
+  const __m128i d1 = _mm_loadu_si128(dstPtr + 1);
+  const __m128i d2 = _mm_loadu_si128(dstPtr + 2);
+  const __m128i eq = _mm_and_si128(_mm_cmpeq_epi32(s0, d0),
+                                   _mm_and_si128(_mm_cmpeq_epi32(s1, d1), _mm_cmpeq_epi32(s2, d2)));
+  if (_mm_movemask_epi8(eq) == 0xFFFF) {
+    return false;
+  }
+  _mm_storeu_si128(dstPtr + 0, s0);
+  _mm_storeu_si128(dstPtr + 1, s1);
+  _mm_storeu_si128(dstPtr + 2, s2);
+  return true;
+#else
+  f32* flat = reinterpret_cast<f32*>(&dst);
+  bool changed = false;
+  for (u32 i = 0; i < 12; ++i) {
+    changed |= store_xf_f32(flat[i], read_bits<u32>(src + i * 4, e));
+  }
+  return changed;
+#endif
+}
+
+// Fast 9-word (3x3 packed into 3x4) normal matrix upload.
+static bool store_xf_nrm3x3_fast(Mat3x4<float>& dst, const u8* src, std::endian e) noexcept {
+  f32* flat = reinterpret_cast<f32*>(&dst);
+  bool changed = false;
+  if (e == std::endian::big) {
+    static constexpr u8 kDstIdx[9] = {0, 1, 2, 4, 5, 6, 8, 9, 10};
+    for (u32 i = 0; i < 9; ++i) {
+      u32 bits;
+      std::memcpy(&bits, src + i * 4, 4);
+      changed |= store_xf_f32(flat[kDstIdx[i]], __builtin_bswap32(bits));
+    }
+  } else {
+    static constexpr u8 kDstIdx[9] = {0, 1, 2, 4, 5, 6, 8, 9, 10};
+    for (u32 i = 0; i < 9; ++i) {
+      u32 bits;
+      std::memcpy(&bits, src + i * 4, 4);
+      changed |= store_xf_f32(flat[kDstIdx[i]], bits);
+    }
+  }
+  return changed;
+}
+
 bool copy_xf_data(u32 addr, const u8* data, u32 len, std::endian e) noexcept {
   if (is_xf_matrix_addr(addr)) {
     bool changed = false;
+    // Fast paths for aligned whole-matrix loads (99%+ of XF matrix uploads).
+    if (len == 12) {
+      if (addr < 0x078 && (addr % 12) == 0) {
+        if (store_xf_mat3x4_fast(g_gxState.pnMtx[addr / 12].pos, data, e)) g_gxState.dirty |= DirtyUniform;
+        return true;
+      }
+      if (addr >= 0x078 && addr < 0x0F0 && ((addr - 0x078) % 12) == 0) {
+        if (store_xf_mat3x4_fast(g_gxState.texMtxs[(addr - 0x078) / 12], data, e)) g_gxState.dirty |= DirtyUniform;
+        return true;
+      }
+      if (addr >= 0x500 && addr < 0x5F0 && ((addr - 0x500) % 12) == 0) {
+        if (store_xf_mat3x4_fast(g_gxState.ptTexMtxs[(addr - 0x500) / 12], data, e)) g_gxState.dirty |= DirtyUniform;
+        return true;
+      }
+    } else if (len == 9 && addr >= 0x400 && addr < 0x45A && ((addr - 0x400) % 9) == 0) {
+      if (store_xf_nrm3x3_fast(g_gxState.pnMtx[(addr - 0x400) / 9].nrm, data, e)) g_gxState.dirty |= DirtyUniform;
+      return true;
+    }
     bool stored = true;
     for (u32 i = 0; i < len; i++) {
       stored &= store_xf_matrix_word(addr + i, read_bits<u32>(data + i * 4, e), changed);

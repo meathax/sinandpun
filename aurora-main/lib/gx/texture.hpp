@@ -45,7 +45,7 @@ void invalidate_bindings() noexcept;
 // GXInvalidateTexAll: cached sources are checked against guest memory before their next reuse.
 void invalidate_sources() noexcept;
 uint64_t current_bind_generation() noexcept;
-void invalidate_replacement(uint64_t replacementId) noexcept;
+bool invalidate_replacement(uint64_t replacementId) noexcept;
 // Thread-safe: queues invalidate_replacement for the texture-cache owner thread.
 void request_replacement_invalidation(uint64_t replacementId) noexcept;
 void end_frame() noexcept;

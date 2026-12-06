@@ -91,11 +91,14 @@ u32 prepare_idx_buffer(ByteBuffer& buf, GXPrimitive prim, u16 vtxStart, u16 vtxC
 	}
 
 	const size_t offset = buf.size();
-	buf.append(pattern.indices.data(), count * sizeof(u16));
-	if (vtxStart != 0) {
-		auto* indices = reinterpret_cast<u16*>(buf.data() + offset);
+	if (vtxStart == 0) {
+		buf.append(pattern.indices.data(), count * sizeof(u16));
+	} else {
+		buf.append_uninitialized(count * sizeof(u16));
+		const u16* __restrict src = pattern.indices.data();
+		auto* __restrict dst = reinterpret_cast<u16*>(buf.data() + offset);
 		for (u32 i = 0; i < count; ++i) {
-			indices[i] = static_cast<u16>(indices[i] + vtxStart);
+			dst[i] = static_cast<u16>(src[i] + vtxStart);
 		}
 	}
 	return count;
@@ -140,12 +143,14 @@ struct DrawCache {
   ShaderInfo shaderInfo{};
   gfx::PipelineRef pipelineRef{};
   gfx::PipelineRef presentationPipeline{};
+  HashType attrsHash{};
   GXBindGroups bindGroups{};
   uint64_t bindGeneration = 0;
   GXVtxFmt fmt = GX_MAX_VTXFMT;
   u8 lineMode = 0;
   bool hasPipeline = false;
   gfx::Range uniformRange{};
+  Mat4x4<float> cachedProjection{};
   gfx::Range fogRange{};
   FogRangeLutKey fogRangeKey{};
   bool hasFogRange = false;
@@ -167,6 +172,14 @@ PnMtxUsage pn_mtx_usage(const uint8_t* vertices, uint16_t vtxCount, uint32_t vtx
   if (g_gxState.vtxDesc[GX_VA_PNMTXIDX] != GX_DIRECT) {
     return {.mask = static_cast<uint16_t>(1u << std::min<uint32_t>(g_gxState.currentPnMtx, MaxPnMtx - 1))};
   }
+  static constexpr uint16_t kRowMask[64] = {
+      1u << 0, 1u << 0, 1u << 0, 1u << 1, 1u << 1, 1u << 1, 1u << 2, 1u << 2, 1u << 2, 1u << 3, 1u << 3, 1u << 3,
+      1u << 4, 1u << 4, 1u << 4, 1u << 5, 1u << 5, 1u << 5, 1u << 6, 1u << 6, 1u << 6, 1u << 7, 1u << 7, 1u << 7,
+      1u << 8, 1u << 8, 1u << 8, 1u << 9, 1u << 9, 1u << 9, 0,       0,       0,       0,       0,       0,
+      0,       0,       0,       0,       0,       0,       0,       0,       0,       0,       0,       0,
+      0,       0,       0,       0,       0,       0,       0,       0,       0,       0,       0,       0,
+      0,       0,       0,       0,
+  };
   // Gathered and hashed in one call: the same bytes a streaming hasher saw (vtxCount, then one
   // row byte per vertex), so the same XXH3 value, without a streaming update per vertex.
   thread_local std::vector<uint8_t> stream;
@@ -174,13 +187,12 @@ PnMtxUsage pn_mtx_usage(const uint8_t* vertices, uint16_t vtxCount, uint32_t vtx
   std::memcpy(stream.data(), &vtxCount, sizeof(vtxCount));
   uint8_t* rows = stream.data() + sizeof(vtxCount);
   uint16_t mask = 0;
-  for (uint16_t vertex = 0; vertex < vtxCount; ++vertex) {
+  const uint8_t* ptr = vertices;
+  for (uint16_t vertex = 0; vertex < vtxCount; ++vertex, ptr += vtxStride) {
     // Matrix-index attributes come first in a vertex and are one byte each.
-    const uint8_t row = vertices[static_cast<size_t>(vertex) * vtxStride] & 0x3fu;
+    const uint8_t row = *ptr & 0x3fu;
     rows[vertex] = row;
-    if (const uint32_t index = row / 3u; index < MaxPnMtx) {
-      mask |= static_cast<uint16_t>(1u << index);
-    }
+    mask |= kRowMask[row];
   }
   return {.mask = mask, .topologySignature = xxh3_hash_s(stream.data(), stream.size())};
 }
@@ -529,6 +541,12 @@ static void push_gx_draw(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, gfx::Rang
     cache.shaderInfo = build_shader_info(cache.config.shaderConfig);
     cache.pipelineRef = gfx::pipeline_ref(cache.config);
     cache.presentationPipeline = {};
+    {
+      Hasher ah;
+      ah.update(cache.config.shaderConfig.attrs);
+      ah.update(cache.config.shaderConfig.vtxStride);
+      cache.attrsHash = ah.digest();
+    }
     cache.targetLayoutKey = targetLayoutKey;
     cache.fmt = fmt;
     cache.lineMode = lineMode;
@@ -607,22 +625,22 @@ static void push_gx_draw(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, gfx::Rang
   const uint8_t* vertices = nullptr;
   uint32_t vtxStride = 0;
   if (interpolate && vtxCount != 0) {
-    vertices = gfx::vertex_data(vertRange);
+    // Read from cached host RAM (sourceVertices) rather than D3D12 write-combined staging memory.
+    vertices = sourceVertices;
     vtxStride = vertRange.size / vtxCount;
     usage = pn_mtx_usage(vertices, vtxCount, vtxStride);
   }
   if (!uniformValid) {
     cache.uniformRange = build_uniform(cache.shaderInfo);
+    const size_t projectionOffset = 16 + (cache.shaderInfo.lineMode != 0 ? 16 : 0);
+    const uint8_t* const uniformData = last_uniform_data();
+    std::memcpy(&cache.cachedProjection, uniformData + projectionOffset, sizeof(cache.cachedProjection));
     state.dirty &= ~DirtyUniform;
     cache.interpUniformBase = UINT32_MAX;
     cache.interpRecorded = false;
     if (interpolate && vertices != nullptr) {
-      const size_t projectionOffset = 16 + (cache.shaderInfo.lineMode != 0 ? 16 : 0);
       const size_t positionOffset = projectionOffset + sizeof(Mat4x4<float>);
       const size_t normalOffset = positionOffset + sizeof(Mat3x4<float>) * (MaxPnMtx + MaxTexMtx);
-      const uint8_t* uniformData = gfx::uniform_data(cache.uniformRange);
-      Mat4x4<float> projection;
-      std::memcpy(&projection, uniformData + projectionOffset, sizeof(projection));
 
       const HashType drawShape = static_cast<HashType>(vtxCount) | (static_cast<HashType>(prim) << 16) |
                                  (static_cast<HashType>(fmt) << 24);
@@ -637,7 +655,7 @@ static void push_gx_draw(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, gfx::Rang
               .texture = textureSignature,
               .matrixTopology = usage.topologySignature,
           },
-          projection, usage.mask,
+          cache.cachedProjection, usage.mask,
           InterpolatedUniformLayout{
               .sourceUniformData = uniformData,
               .uniformSize = cache.uniformRange.size,
@@ -687,16 +705,16 @@ static void push_gx_draw(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, gfx::Rang
       state.colorUpdate && !gfx::is_offscreen() && webgpu::scene_fx::lights_enabled())
     record_emissive_light(cache.config.shaderConfig, prim, sourceVertices, vtxCount);
   NativeSceneDraw* scene = nullptr;
+  // Orthographic draws output velocity.a = 0 in the fragment shader (keeping underlying 3D motion),
+  // so they never need CPU per-vertex clip history tracking or storage buffer uploads.
   const bool wantVelocity = velocity_capture_enabled() && state.colorUpdate && !gfx::is_offscreen() &&
-                            (!directParticles || state.projType == GX_ORTHOGRAPHIC);
+                            state.projType == GX_PERSPECTIVE && !directParticles;
   if ((nativeScene && !directParticles) || wantVelocity) {
-    const size_t projOffset = 16 + (cache.shaderInfo.lineMode != 0 ? 16 : 0);
-    Mat4x4<float> projection;
-    std::memcpy(&projection, gfx::uniform_data(cache.uniformRange) + projOffset, sizeof(projection));
     const HashType material = xxh3_hash_s(&cache.bindGroups.textureBindGroup, sizeof(cache.bindGroups.textureBindGroup), cache.pipelineRef);
     if (wantVelocity)
-      immediates._pad = record_previous_clip(cache.config.shaderConfig, prim, sourceVertices, vtxCount, projection, material);
-    if (nativeScene) scene = record_native_scene(cache.config.shaderConfig, prim, sourceVertices, vtxCount, projection, material,
+      immediates._pad =
+          record_previous_clip(cache.config.shaderConfig, prim, sourceVertices, vtxCount, cache.cachedProjection, material, cache.attrsHash);
+    if (nativeScene) scene = record_native_scene(cache.config.shaderConfig, prim, sourceVertices, vtxCount, cache.cachedProjection, material,
                                 translucent);
   }
   cache.lastDrawFmt = fmt;

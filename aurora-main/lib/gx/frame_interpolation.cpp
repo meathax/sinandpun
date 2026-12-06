@@ -2,6 +2,7 @@
 #include "native_scene.hpp"
 
 #include "../internal.hpp"
+#include "../thread.hpp"
 #include "aurora/gfx.h"
 #include "../gfx/presentation.hpp"
 #include "../gfx/recording.hpp"
@@ -14,9 +15,11 @@
 #error "frame_interpolation.cpp must be compiled with -fno-finite-math-only; its NaN filtering is load-bearing for memory safety (see comment above)."
 #endif
 
+#include <absl/container/flat_hash_map.h>
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <bit>
 #include <cmath>
 #include <condition_variable>
 #include <cstdio>
@@ -125,6 +128,11 @@ private:
   }
 
   void worker_loop() {
+    thread::set_current({
+        .name = "Aurora interp worker",
+        .priority = thread::Priority::Normal,
+        .affinity = thread::Affinity::SharedCache,
+    });
     uint64_t seenGeneration = 0;
     while (true) {
       {
@@ -162,6 +170,9 @@ struct FrameTransformSnapshot {
     // Content hash of each used slot's position/normal pair. A mesh split across draws
     // repeats bone matrices byte for byte, so the seal can pair slots across draws.
     std::array<HashType, MaxPnMtx> slotHash{};
+    // Precomputed sum of used joint translations and count for O(1) centroid rejection.
+    double posSum[3]{};
+    uint32_t slotCount = 0;
   };
   std::unique_ptr<IndexedMatrices> indexedMatrices;
 };
@@ -184,7 +195,7 @@ struct Quaternion {
 
 struct PendingUniformInterpolation {
   size_t currentTransformIndex = 0;
-  const uint8_t* sourceUniformData = nullptr;
+  size_t sourceUniformOffset = 0;
   uint8_t* uniformData = nullptr;
   size_t uniformSize = 0;
   size_t projectionOffset = 0;
@@ -195,12 +206,16 @@ struct PendingUniformInterpolation {
   bool indexedMatrices = false;
 };
 
+// Cached-RAM mirror of each staged draw's source uniform block. Avoids reading back
+// from D3D12 write-combined staging memory across the interpolation worker pool.
+std::vector<uint8_t> s_sourceUniformMirror;
+
 std::vector<FrameTransformEntry> s_previousFrameTransforms;
 std::vector<FrameTransformEntry> s_currentFrameTransforms;
-std::unordered_map<HashType, std::vector<size_t>> s_previousTransformIndices;
-std::unordered_map<HashType, std::vector<size_t>> s_currentTransformIndices;
-std::unordered_map<HashType, std::vector<size_t>> s_previousStableTransformIndices;
-std::unordered_map<HashType, std::vector<size_t>> s_currentStableTransformIndices;
+absl::flat_hash_map<HashType, std::vector<size_t>> s_previousTransformIndices;
+absl::flat_hash_map<HashType, std::vector<size_t>> s_currentTransformIndices;
+absl::flat_hash_map<HashType, std::vector<size_t>> s_previousStableTransformIndices;
+absl::flat_hash_map<HashType, std::vector<size_t>> s_currentStableTransformIndices;
 
 // Free list for the indexed-matrix snapshots; per-draw heap allocation was the
 // hottest cost in this path. Unused slots keep stale data, consumers mask first.
@@ -246,7 +261,7 @@ void retire_frame_transforms() noexcept {
 
 // clear() destroys every node, so empty the vectors in place and let a stable scene
 // reuse them. Fall back to a real clear once the map outgrows the live set.
-void clear_index_map_keep_nodes(std::unordered_map<HashType, std::vector<size_t>>& map,
+void clear_index_map_keep_nodes(absl::flat_hash_map<HashType, std::vector<size_t>>& map,
                                 size_t liveEntries) {
   if (map.size() > liveEntries + 256) {
     map.clear();
@@ -393,6 +408,18 @@ double effective_target_fps(uint32_t sampleBudget) noexcept {
 void plan_frame(uint32_t sampleBudget) noexcept {
   if (native_scene_enabled()) { s_plan = {}; s_plan.nativeShown = true; return; }
   const double fps = effective_target_fps(sampleBudget);
+  if (sampleBudget == 0 || fps <= 60.0 + kGridSnap) {
+    // At native 60 Hz (or when the pacing budget drops to 0 slots), reset the phase so we
+    // present every native frame directly instead of carrying a half-phase interpolated slot
+    // that hides nativeShown and stalls presentation if the slot guard drops it.
+    s_gridPos = 1.0;
+    s_plan = {};
+    s_plan.nativeShown = true;
+    s_plan.step = 1.0f;
+    s_diagPlannedFps.store(60.0f, std::memory_order_relaxed);
+    s_diagPlannedPresents.store(1u, std::memory_order_relaxed);
+    return;
+  }
   const double step = 60.0 / fps;
   if (s_gridReset.exchange(false, std::memory_order_acq_rel)) {
     s_gridPos = step;
@@ -775,21 +802,17 @@ bool interpolate_indexed_transform(const Mat3x4<float>& previous,
 float transform_match_distance_squared(const Mat3x4<float>& previous,
                                        const Mat3x4<float>& current) noexcept {
   // Translation dominates in game units; the 3x3 part only breaks ties between
-  // repeated meshes at the same origin.
-  double distance = 0.0;
-  const std::array<Vec4<float>, 3> previousRows{previous.m0, previous.m1, previous.m2};
-  const std::array<Vec4<float>, 3> currentRows{current.m0, current.m1, current.m2};
-  for (size_t row = 0; row < 3; ++row) {
-    for (size_t column = 0; column < 4; ++column) {
-      const double before = previousRows[row][column];
-      const double after = currentRows[row][column];
-      if (!std::isfinite(before) || !std::isfinite(after)) {
-        return std::numeric_limits<float>::infinity();
-      }
-      const double delta = after - before;
-      distance += delta * delta;
-    }
-  }
+  // repeated meshes at the same origin. IEEE-754 guarantees any NaN/Inf input
+  // makes `distance` non-finite (compiled with -fno-finite-math-only).
+  const auto rowDiffSq = [](const Vec4<float>& a, const Vec4<float>& b) noexcept {
+    const double d0 = static_cast<double>(b[0]) - static_cast<double>(a[0]);
+    const double d1 = static_cast<double>(b[1]) - static_cast<double>(a[1]);
+    const double d2 = static_cast<double>(b[2]) - static_cast<double>(a[2]);
+    const double d3 = static_cast<double>(b[3]) - static_cast<double>(a[3]);
+    return d0 * d0 + d1 * d1 + d2 * d2 + d3 * d3;
+  };
+  const double distance = rowDiffSq(previous.m0, current.m0) + rowDiffSq(previous.m1, current.m1) +
+                          rowDiffSq(previous.m2, current.m2);
   if (!std::isfinite(distance) || distance > std::numeric_limits<float>::max()) {
     return std::numeric_limits<float>::infinity();
   }
@@ -819,48 +842,52 @@ bool indexed_pair_plausible(const FrameTransformSnapshot& previous, const FrameT
       current.usedMatrixMask == 0) {
     return false;
   }
-  const auto translation = [](const Mat3x4<float>& m) {
-    return std::array<double, 3>{m.m0.w(), m.m1.w(), m.m2.w()};
-  };
-  std::array<double, 3> before{}, after{};
-  double count = 0;
-  for (size_t i = 0; i < MaxPnMtx; ++i) {
-    if ((current.usedMatrixMask & (1u << i)) == 0) continue;
-    const auto b = translation(previous.indexedMatrices->position[i]);
-    const auto a = translation(current.indexedMatrices->position[i]);
-    for (unsigned r = 0; r < 3; ++r) {
-      before[r] += b[r];
-      after[r] += a[r];
-    }
-    ++count;
-  }
-  double moved = 0;
-  for (unsigned r = 0; r < 3; ++r) {
-    before[r] /= count;
-    after[r] /= count;
-    moved += (after[r] - before[r]) * (after[r] - before[r]);
-  }
+  const auto& prevIdx = *previous.indexedMatrices;
+  const auto& currIdx = *current.indexedMatrices;
+  const double count = static_cast<double>(currIdx.slotCount);
+  const double invCount = 1.0 / count;
+  const double before0 = prevIdx.posSum[0] * invCount;
+  const double before1 = prevIdx.posSum[1] * invCount;
+  const double before2 = prevIdx.posSum[2] * invCount;
+  const double after0 = currIdx.posSum[0] * invCount;
+  const double after1 = currIdx.posSum[1] * invCount;
+  const double after2 = currIdx.posSum[2] * invCount;
+  const double md0 = after0 - before0;
+  const double md1 = after1 - before1;
+  const double md2 = after2 - before2;
+  const double moved = md0 * md0 + md1 * md1 + md2 * md2;
   if (!(moved <= double(kMaximumTranslationPerFrame) * kMaximumTranslationPerFrame)) return false;
   // Per joint as well as overall: when a slot holds a different bone than last frame, the averages
   // barely move but that one joint (and every vertex on it) is blended from another bone's place.
-  std::array<double, MaxPnMtx> jointResidual{}, jointRadius{};
+  double jointResidual[MaxPnMtx];
+  double jointRadius[MaxPnMtx];
   double residual = 0, extent = 0;
-  for (size_t i = 0; i < MaxPnMtx; ++i) {
-    if ((current.usedMatrixMask & (1u << i)) == 0) continue;
-    const auto b = translation(previous.indexedMatrices->position[i]);
-    const auto a = translation(current.indexedMatrices->position[i]);
-    for (unsigned r = 0; r < 3; ++r) {
-      const double x = a[r] - after[r], y = b[r] - before[r];
-      jointResidual[i] += (x - y) * (x - y);
-      jointRadius[i] += 0.5 * (x * x + y * y);
-    }
-    residual += jointResidual[i];
-    extent += jointRadius[i];
+  uint32_t mask = current.usedMatrixMask;
+  while (mask != 0) {
+    const unsigned i = static_cast<unsigned>(std::countr_zero(mask));
+    mask &= mask - 1u;
+    const auto& bp = prevIdx.position[i];
+    const auto& ap = currIdx.position[i];
+    const double x0 = static_cast<double>(ap.m0.w()) - after0;
+    const double y0 = static_cast<double>(bp.m0.w()) - before0;
+    const double x1 = static_cast<double>(ap.m1.w()) - after1;
+    const double y1 = static_cast<double>(bp.m1.w()) - before1;
+    const double x2 = static_cast<double>(ap.m2.w()) - after2;
+    const double y2 = static_cast<double>(bp.m2.w()) - before2;
+    const double d0 = x0 - y0, d1 = x1 - y1, d2 = x2 - y2;
+    const double jr = d0 * d0 + d1 * d1 + d2 * d2;
+    const double jrad = 0.5 * (x0 * x0 + y0 * y0 + x1 * x1 + y1 * y1 + x2 * x2 + y2 * y2);
+    jointResidual[i] = jr;
+    jointRadius[i] = jrad;
+    residual += jr;
+    extent += jrad;
   }
   if (!std::isfinite(residual) || residual > 0.27 * extent + 1e-6 * count) return false;
-  const double meanRadius = extent / count;
-  for (size_t i = 0; i < MaxPnMtx; ++i) {
-    if ((current.usedMatrixMask & (1u << i)) == 0) continue;
+  const double meanRadius = extent * invCount;
+  mask = current.usedMatrixMask;
+  while (mask != 0) {
+    const unsigned i = static_cast<unsigned>(std::countr_zero(mask));
+    mask &= mask - 1u;
     if (jointResidual[i] > 0.27 * (jointRadius[i] + meanRadius) + 1e-6) return false;
   }
   return true;
@@ -918,10 +945,10 @@ float snapshot_match_distance_squared(const FrameTransformEntry& previousEntry,
 
   double distance = 0.0;
   size_t matchedMatrices = 0;
-  for (size_t currentIndex = 0; currentIndex < MaxPnMtx; ++currentIndex) {
-    if ((current.usedMatrixMask & (1u << currentIndex)) == 0) {
-      continue;
-    }
+  uint32_t mask = current.usedMatrixMask;
+  while (mask != 0) {
+    const size_t currentIndex = static_cast<size_t>(std::countr_zero(mask));
+    mask &= mask - 1u;
     const float matrixDistance = transform_match_distance_squared(
         previous.indexedMatrices->position[currentIndex],
         current.indexedMatrices->position[currentIndex]);
@@ -1094,6 +1121,7 @@ void begin_frame_interpolation() noexcept {
   clear_index_map_keep_nodes(s_currentTransformIndices, s_previousFrameTransforms.size());
   clear_index_map_keep_nodes(s_currentStableTransformIndices, s_previousFrameTransforms.size());
   s_pendingUniformInterpolations.clear();
+  s_sourceUniformMirror.clear();
   s_perspectiveCandidates = 0;
   s_perspectiveMatchable = 0;
   s_perspectiveMatches = 0;
@@ -1108,6 +1136,7 @@ void finalize_frame_interpolation() noexcept {
     s_diagLateSealDrops.fetch_add(1, std::memory_order_relaxed);
     s_hasInterpolatedFrame.store(false, std::memory_order_release);
     s_pendingUniformInterpolations.clear();
+    s_sourceUniformMirror.clear();
     retire_frame_transforms();
     return;
   }
@@ -1135,7 +1164,7 @@ void finalize_frame_interpolation() noexcept {
   static std::vector<size_t> groupCurrentIndices;
   static std::vector<size_t> groupPreviousIndices;
   static std::vector<MatchEdge> edges;
-  static std::unordered_map<uint64_t, std::vector<uint32_t>> gridCells;
+  static absl::flat_hash_map<uint64_t, std::vector<uint32_t>> gridCells;
   currentToPrevious.assign(s_currentFrameTransforms.size(), SIZE_MAX);
   previousMatched.assign(s_previousFrameTransforms.size(), 0);
   currentMatched.assign(s_currentFrameTransforms.size(), 0);
@@ -1408,10 +1437,13 @@ void finalize_frame_interpolation() noexcept {
 
   if (eligible) {
     // Prepare each matched pair once: every sample of a draw shares the same
-    // previous/current matrices. A flat vector keeps the sample tasks parallel.
-    std::vector<PreparedTransformInterpolation> preparedTransforms(s_currentFrameTransforms.size());
-    std::vector<uint8_t> preparedTransformState(s_currentFrameTransforms.size(), 0);
-    std::vector<PreparedAffinePair> preparedPairs;
+    // previous/current matrices. Static scratch avoids per-frame heap churn.
+    static std::vector<PreparedTransformInterpolation> preparedTransforms;
+    static std::vector<uint8_t> preparedTransformState;
+    static std::vector<PreparedAffinePair> preparedPairs;
+    preparedTransforms.assign(s_currentFrameTransforms.size(), PreparedTransformInterpolation{});
+    preparedTransformState.assign(s_currentFrameTransforms.size(), 0);
+    preparedPairs.clear();
     preparedPairs.reserve(s_pendingUniformInterpolations.size() * 2);
 
     const auto appendPreparedPair = [&](const Mat3x4<float>& previousPosition,
@@ -1462,10 +1494,10 @@ void finalize_frame_interpolation() noexcept {
 
     for (uint32_t palette = 0; palette < paletteDraws.size(); ++palette) {
       const auto& transform = s_currentFrameTransforms[paletteDraws[palette]].transform;
-      for (uint32_t slot = 0; slot < MaxPnMtx; ++slot) {
-        if ((transform.usedMatrixMask & (1u << slot)) == 0) {
-          continue;
-        }
+      uint32_t mask = transform.usedMatrixMask;
+      while (mask != 0) {
+        const uint32_t slot = static_cast<uint32_t>(std::countr_zero(mask));
+        mask &= mask - 1u;
         paletteSlotKeys.push_back({combine_identity(transform.indexedMatrices->slotHash[slot],
                                                    transform.viewportIdentity), palette, slot});
       }
@@ -1498,10 +1530,10 @@ void finalize_frame_interpolation() noexcept {
       if (!previous.indexedMatrices || previous.usedMatrixMask != current.usedMatrixMask) {
         continue;
       }
-      for (uint32_t slot = 0; slot < MaxPnMtx; ++slot) {
-        if ((current.usedMatrixMask & (1u << slot)) == 0) {
-          continue;
-        }
+      uint32_t mask = current.usedMatrixMask;
+      while (mask != 0) {
+        const uint32_t slot = static_cast<uint32_t>(std::countr_zero(mask));
+        mask &= mask - 1u;
         resolvedSlots[static_cast<size_t>(palette) * MaxPnMtx + slot] = {
             &previous.indexedMatrices->position[slot], &previous.indexedMatrices->normal[slot]};
       }
@@ -1581,10 +1613,10 @@ void finalize_frame_interpolation() noexcept {
         // A palette is one deformation unit: interpolating only the resolved slots cracks
         // the mesh, so any unresolved slot duplicates the whole current draw.
         bool allSlotsValid = true;
-        for (size_t slot = 0; slot < MaxPnMtx; ++slot) {
-          if ((current.usedMatrixMask & (1u << slot)) == 0) {
-            continue;
-          }
+        uint32_t mask = current.usedMatrixMask;
+        while (mask != 0) {
+          const size_t slot = static_cast<size_t>(std::countr_zero(mask));
+          mask &= mask - 1u;
           const auto& resolved = resolvedSlots[static_cast<size_t>(palette) * MaxPnMtx + slot];
           if (resolved.position == nullptr) {
             allSlotsValid = false;
@@ -1686,29 +1718,38 @@ void finalize_frame_interpolation() noexcept {
       }
     }
 
+    const uint8_t* const uniformMirrorBase = s_sourceUniformMirror.data();
     const auto interpolatePendingUniform = [&](const auto& task) {
       if (task.currentTransformIndex >= s_currentFrameTransforms.size()) {
         return;
       }
 
+      const uint8_t* const srcUniform = uniformMirrorBase + task.sourceUniformOffset;
       const auto& current = s_currentFrameTransforms[task.currentTransformIndex].transform;
-      std::memcpy(task.uniformData, task.sourceUniformData, task.uniformSize);
       const auto& prepared = preparedTransforms[task.currentTransformIndex];
-      if (task.indexedMatrices && !prepared.indexedValid) {
+      const size_t previousTransformIndex = prepared.previousProjectionEntry;
+      if ((task.indexedMatrices && !prepared.indexedValid) ||
+          previousTransformIndex >= s_previousFrameTransforms.size()) {
+        std::memcpy(task.uniformData, srcUniform, task.uniformSize);
         return;
       }
+
+      // Assemble and patch the interpolated uniform block in L1-cached thread-local scratch, then
+      // emit one sequential streaming copy into the D3D12 write-combined staging buffer.
+      thread_local std::vector<uint8_t> scratch;
+      if (scratch.size() < task.uniformSize) {
+        scratch.resize(task.uniformSize);
+      }
+      uint8_t* const dst = scratch.data();
+      std::memcpy(dst, srcUniform, task.uniformSize);
+
       // The projection comes from whichever previous entry supplied the transforms, which
       // for a borrowed palette is a sibling's partner.
-      const size_t previousTransformIndex = prepared.previousProjectionEntry;
-      if (previousTransformIndex >= s_previousFrameTransforms.size()) {
-        return;
-      }
       const auto& previous = s_previousFrameTransforms[previousTransformIndex].transform;
       const float weight = task.weight;
       const auto interpolatedProjection =
           interpolate_projection(previous.projection, current.projection, weight);
-      std::memcpy(task.uniformData + task.projectionOffset, &interpolatedProjection,
-                  sizeof(interpolatedProjection));
+      std::memcpy(dst + task.projectionOffset, &interpolatedProjection, sizeof(interpolatedProjection));
 
       const auto interpolateMatrixSlot = [&](size_t currentIndex, size_t pairOffset) {
         if (pairOffset == kNoPreparedPair) {
@@ -1718,24 +1759,24 @@ void finalize_frame_interpolation() noexcept {
         Mat3x4<float> interpolatedNormal{};
         evaluate_affine_pair(preparedPairs[pairOffset], weight, interpolatedPosition);
         evaluate_affine_pair(preparedPairs[pairOffset + 1], weight, interpolatedNormal);
-        std::memcpy(task.uniformData + task.positionOffset + currentIndex * sizeof(Mat3x4<float>),
+        std::memcpy(dst + task.positionOffset + currentIndex * sizeof(Mat3x4<float>),
                     &interpolatedPosition, sizeof(interpolatedPosition));
-        std::memcpy(task.uniformData + task.normalOffset + currentIndex * sizeof(Mat3x4<float>),
+        std::memcpy(dst + task.normalOffset + currentIndex * sizeof(Mat3x4<float>),
                     &interpolatedNormal, sizeof(interpolatedNormal));
       };
       if (task.indexedMatrices) {
-        if (!current.indexedMatrices) {
-          return;
-        }
-        for (size_t currentIndex = 0; currentIndex < MaxPnMtx; ++currentIndex) {
-          if ((current.usedMatrixMask & (1u << currentIndex)) == 0) {
-            continue;
+        if (current.indexedMatrices) {
+          uint32_t mask = current.usedMatrixMask;
+          while (mask != 0) {
+            const size_t currentIndex = static_cast<size_t>(std::countr_zero(mask));
+            mask &= mask - 1u;
+            interpolateMatrixSlot(currentIndex, prepared.indexedPairOffsets[currentIndex]);
           }
-          interpolateMatrixSlot(currentIndex, prepared.indexedPairOffsets[currentIndex]);
         }
       } else {
         interpolateMatrixSlot(task.currentMatrix, prepared.nonIndexedPairOffset);
       }
+      std::memcpy(task.uniformData, dst, task.uniformSize);
     };
     // A handful of tasks costs more to schedule than to run. The pool stands in for
     // std::execution::par, which libc++ does not provide at all.
@@ -1751,6 +1792,7 @@ void finalize_frame_interpolation() noexcept {
   }
   s_hasInterpolatedFrame.store(eligible, std::memory_order_release);
   s_pendingUniformInterpolations.clear();
+  s_sourceUniformMirror.clear();
   // The index maps are emptied node-preservingly by the next
   // begin_frame_interpolation.
   retire_frame_transforms();
@@ -1794,6 +1836,7 @@ void drop_pending_frame_interpolation_uniforms() noexcept {
   // Pending tasks hold raw pointers into the mapped uniform staging range, so anything
   // that unmaps or rotates that buffer first has to drop the tasks.
   s_pendingUniformInterpolations.clear();
+  s_sourceUniformMirror.clear();
 }
 
 void mark_frame_interpolation_replay_unsafe() noexcept {
@@ -1831,15 +1874,20 @@ void extend_interpolation_draw(uint16_t usedPnMtxMask) noexcept {
   if (addedSlots == 0) {
     return;
   }
-  for (size_t slot = 0; slot < MaxPnMtx; ++slot) {
-    if ((addedSlots & (1u << slot)) == 0) {
-      continue;
-    }
-    snapshot.indexedMatrices->position[slot] = g_gxState.pnMtx[slot].pos;
-    snapshot.indexedMatrices->normal[slot] = g_gxState.pnMtx[slot].nrm;
+  uint32_t mask = addedSlots;
+  while (mask != 0) {
+    const size_t slot = static_cast<size_t>(std::countr_zero(mask));
+    mask &= mask - 1u;
+    const auto& pos = g_gxState.pnMtx[slot].pos;
+    const auto& nrm = g_gxState.pnMtx[slot].nrm;
+    snapshot.indexedMatrices->position[slot] = pos;
+    snapshot.indexedMatrices->normal[slot] = nrm;
     snapshot.indexedMatrices->slotHash[slot] =
-        xxh3_hash_s(&g_gxState.pnMtx[slot].pos, sizeof(Mat3x4<float>),
-                    xxh3_hash_s(&g_gxState.pnMtx[slot].nrm, sizeof(Mat3x4<float>)));
+        xxh3_hash_s(&pos, sizeof(Mat3x4<float>), xxh3_hash_s(&nrm, sizeof(Mat3x4<float>)));
+    snapshot.indexedMatrices->posSum[0] += static_cast<double>(pos.m0.w());
+    snapshot.indexedMatrices->posSum[1] += static_cast<double>(pos.m1.w());
+    snapshot.indexedMatrices->posSum[2] += static_cast<double>(pos.m2.w());
+    ++snapshot.indexedMatrices->slotCount;
   }
   snapshot.usedMatrixMask |= addedSlots;
 }
@@ -1853,7 +1901,15 @@ std::array<gfx::Range, MaxInterpolatedFrames> record_interpolation_draw(
   const auto& viewport = g_gxState.logicalViewport;
   const std::array viewportValues{viewport.left, viewport.top, viewport.width,
                                   viewport.height, viewport.znear, viewport.zfar};
-  const HashType viewportIdentity = xxh3_hash_s(viewportValues.data(), sizeof(viewportValues));
+  static std::array<float, 6> cachedViewportValues{};
+  static HashType cachedViewportIdentity = 0;
+  static bool hasCachedViewport = false;
+  if (!hasCachedViewport || cachedViewportValues != viewportValues) {
+    cachedViewportValues = viewportValues;
+    cachedViewportIdentity = xxh3_hash_s(viewportValues.data(), sizeof(viewportValues));
+    hasCachedViewport = true;
+  }
+  const HashType viewportIdentity = cachedViewportIdentity;
   auto identity = drawIdentity;
   identity.combined = combine_identity(identity.combined, viewportIdentity);
   identity.pipeline = combine_identity(identity.pipeline, viewportIdentity);
@@ -1864,17 +1920,26 @@ std::array<gfx::Range, MaxInterpolatedFrames> record_interpolation_draw(
   };
   if (uniformLayout.indexedMatrices) {
     snapshot.indexedMatrices = acquire_indexed_matrices();
+    snapshot.indexedMatrices->posSum[0] = 0.0;
+    snapshot.indexedMatrices->posSum[1] = 0.0;
+    snapshot.indexedMatrices->posSum[2] = 0.0;
+    snapshot.indexedMatrices->slotCount = 0;
     // Only the used slots are copied; consumers mask with usedMatrixMask, so the stale
     // pool contents of unused slots are never read.
-    for (size_t i = 0; i < MaxPnMtx; ++i) {
-      if ((usedPnMtxMask & (1u << i)) == 0) {
-        continue;
-      }
-      snapshot.indexedMatrices->position[i] = g_gxState.pnMtx[i].pos;
-      snapshot.indexedMatrices->normal[i] = g_gxState.pnMtx[i].nrm;
+    uint32_t mask = usedPnMtxMask;
+    while (mask != 0) {
+      const size_t i = static_cast<size_t>(std::countr_zero(mask));
+      mask &= mask - 1u;
+      const auto& pos = g_gxState.pnMtx[i].pos;
+      const auto& nrm = g_gxState.pnMtx[i].nrm;
+      snapshot.indexedMatrices->position[i] = pos;
+      snapshot.indexedMatrices->normal[i] = nrm;
       snapshot.indexedMatrices->slotHash[i] =
-          xxh3_hash_s(&g_gxState.pnMtx[i].pos, sizeof(Mat3x4<float>),
-                      xxh3_hash_s(&g_gxState.pnMtx[i].nrm, sizeof(Mat3x4<float>)));
+          xxh3_hash_s(&pos, sizeof(Mat3x4<float>), xxh3_hash_s(&nrm, sizeof(Mat3x4<float>)));
+      snapshot.indexedMatrices->posSum[0] += static_cast<double>(pos.m0.w());
+      snapshot.indexedMatrices->posSum[1] += static_cast<double>(pos.m1.w());
+      snapshot.indexedMatrices->posSum[2] += static_cast<double>(pos.m2.w());
+      ++snapshot.indexedMatrices->slotCount;
     }
   } else {
     const size_t currentMatrix = std::min<size_t>(g_gxState.currentPnMtx, MaxPnMtx - 1);
@@ -1911,13 +1976,17 @@ std::array<gfx::Range, MaxInterpolatedFrames> record_interpolation_draw(
   // Interpolated copies multiply uniform usage; past the staging budget the draw just presents uninterpolated.
   constexpr size_t UniformReserve = 2u << 20;
   const uint32_t sampleCount = s_activeInterpolationSamples.load(std::memory_order_acquire);
-  if (frame_interpolation_replay_safe() && stageInterpolation &&
+  if (frame_interpolation_replay_safe() && stageInterpolation && sampleCount > 0 &&
       gfx::uniform_space_available(uniformLayout.uniformSize, sampleCount, UniformReserve)) {
+    const size_t mirrorOffset = s_sourceUniformMirror.size();
+    s_sourceUniformMirror.resize(mirrorOffset + uniformLayout.uniformSize);
+    std::memcpy(s_sourceUniformMirror.data() + mirrorOffset, uniformLayout.sourceUniformData,
+                uniformLayout.uniformSize);
     for (uint32_t sample = 0; sample < sampleCount; ++sample) {
       auto [interpolatedBuffer, interpolatedRange] = gfx::map_uniform(uniformLayout.uniformSize);
       s_pendingUniformInterpolations.push_back({
           .currentTransformIndex = currentTransformIndex,
-          .sourceUniformData = uniformLayout.sourceUniformData,
+          .sourceUniformOffset = mirrorOffset,
           .uniformData = interpolatedBuffer.data(),
           .uniformSize = uniformLayout.uniformSize,
           .projectionOffset = uniformLayout.projectionOffset,

@@ -27,9 +27,6 @@ static sqlite3_stmt* store_stmt;
 static bool cache_broken;
 static std::mutex cache_mutex;
 static std::vector<XXH128_hash_t> cache_keys_used;
-#if defined(AURORA_CACHE_USE_ZSTD)
-static std::vector<uint8_t> compress_buffer;
-#endif
 
 constexpr int CACHE_SCHEMA = 2;
 // % of rows pruned to trigger a full VACUUM
@@ -250,105 +247,156 @@ static bool cache_init() {
 }
 
 size_t load_from_cache(void const* key, size_t keySize, void* value, size_t valueSize, void*) {
-  std::lock_guard lock(cache_mutex);
-
-  if (!cache_init()) {
-    return 0;
-  }
-
-  sqlite::Transaction tx(db, Log);
-
-  if (!tx) {
-    Log.error("Failed to open load transaction");
-    return 0;
-  }
-
+  // Hash outside the mutex so parallel pipeline workers do not serialize on XXH128.
   const auto keyHash = XXH128(key, keySize, 0);
-  check(sqlite3_bind_blob(load_stmt, 1, &keyHash, sizeof(keyHash), SQLITE_TRANSIENT));
 
-  const auto ret = sqlite3_step(load_stmt);
-  size_t foundSize;
-  bool loadSucceeded = false;
-
-  if (ret == SQLITE_ROW) {
-    // Hit
-    const auto foundPtr = sqlite3_column_blob(load_stmt, 0);
-    foundSize = sqlite3_column_int64(load_stmt, 1);
-    const bool compressed = sqlite3_column_int(load_stmt, 2) != 0;
-    const auto blobSize = sqlite3_column_bytes(load_stmt, 0);
-    bool validEntry = foundPtr && foundSize > 0 && foundSize <= 256u * 1024u * 1024u;
-
-    if (!compressed) {
-      validEntry = validEntry && foundSize == static_cast<size_t>(blobSize);
-    }
+  size_t foundSize = 0;
+  bool needDecompress = false;
 #if defined(AURORA_CACHE_USE_ZSTD)
-    else {
-      const auto decodedSize = ZSTD_getFrameContentSize(foundPtr, blobSize);
-      validEntry = validEntry && decodedSize == foundSize;
-    }
-#else
-    else {
-      validEntry = false;
-    }
+  thread_local std::vector<uint8_t> load_compress_buf;
+  size_t compBytes = 0;
 #endif
-    if (!validEntry) {
-      Log.warn("Ignoring invalid shader cache entry");
-      sqlite3_reset(load_stmt);
+
+  {
+    std::lock_guard lock(cache_mutex);
+
+    if (!cache_init()) {
       return 0;
     }
 
-    if (value && valueSize == foundSize) {
-      loadSucceeded = true;
+    sqlite::Transaction tx(db, Log);
 
-      if (compressed) {
+    if (!tx) {
+      Log.error("Failed to open load transaction");
+      return 0;
+    }
+
+    check(sqlite3_bind_blob(load_stmt, 1, &keyHash, sizeof(keyHash), SQLITE_TRANSIENT));
+
+    const auto ret = sqlite3_step(load_stmt);
+    bool loadSucceeded = false;
+
+    if (ret == SQLITE_ROW) {
+      // Hit
+      const auto foundPtr = sqlite3_column_blob(load_stmt, 0);
+      foundSize = sqlite3_column_int64(load_stmt, 1);
+      const bool compressed = sqlite3_column_int(load_stmt, 2) != 0;
+      const auto blobSize = sqlite3_column_bytes(load_stmt, 0);
+      bool validEntry = foundPtr && foundSize > 0 && foundSize <= 256u * 1024u * 1024u;
+
+      if (!compressed) {
+        validEntry = validEntry && foundSize == static_cast<size_t>(blobSize);
+      }
 #if defined(AURORA_CACHE_USE_ZSTD)
-        const auto compSize = sqlite3_column_bytes(load_stmt, 0);
-        const auto zstdRet = ZSTD_decompress(value, valueSize, foundPtr, compSize);
-
-        if (ZSTD_isError(zstdRet)) {
-          Log.error("zstd decompression error: {}", ZSTD_getErrorName(zstdRet));
-          foundSize = 0;
-          loadSucceeded = false;
-        } else if (zstdRet != foundSize) {
-          Log.error("zstd decompression size mismatch: expected {}, got {}", foundSize, zstdRet);
-          foundSize = 0;
-          loadSucceeded = false;
-        }
+      else {
+        const auto decodedSize = ZSTD_getFrameContentSize(foundPtr, blobSize);
+        validEntry = validEntry && decodedSize == foundSize;
+      }
 #else
-        Log.error("Cache entry is zstd-compressed but zstd support is disabled");
-        foundSize = 0;
-        loadSucceeded = false;
+      else {
+        validEntry = false;
+      }
 #endif
-      } else {
-        if (foundSize != 0 && !foundPtr) {
-          Log.error("Cache entry is missing raw value data");
+      if (!validEntry) {
+        Log.warn("Ignoring invalid shader cache entry");
+        sqlite3_reset(load_stmt);
+        return 0;
+      }
+
+      if (value && valueSize == foundSize) {
+        loadSucceeded = true;
+
+        if (compressed) {
+#if defined(AURORA_CACHE_USE_ZSTD)
+          compBytes = static_cast<size_t>(blobSize);
+          if (load_compress_buf.size() < compBytes) {
+            load_compress_buf.resize(compBytes);
+          }
+          std::memcpy(load_compress_buf.data(), foundPtr, compBytes);
+          needDecompress = true;
+#else
+          Log.error("Cache entry is zstd-compressed but zstd support is disabled");
           foundSize = 0;
           loadSucceeded = false;
-        } else if (foundSize != 0) {
-          std::memcpy(value, foundPtr, foundSize);
+#endif
+        } else {
+          if (foundSize != 0 && !foundPtr) {
+            Log.error("Cache entry is missing raw value data");
+            foundSize = 0;
+            loadSucceeded = false;
+          } else if (foundSize != 0) {
+            std::memcpy(value, foundPtr, foundSize);
+          }
         }
       }
+    } else if (ret == SQLITE_DONE) {
+      // Miss
+      foundSize = 0;
+    } else {
+      Log.error("Looking up cache key failed: {}", sqlite3_errmsg(db));
+      sqlite3_reset(load_stmt);
+      cache_broken = true;
+      return 0;
     }
-  } else if (ret == SQLITE_DONE) {
-    // Miss
-    foundSize = 0;
-  } else {
-    Log.error("Looking up cache key failed: {}", sqlite3_errmsg(db));
-    sqlite3_reset(load_stmt);
-    cache_broken = true;
-    return 0;
+
+    check(sqlite3_reset(load_stmt));
+
+    if (loadSucceeded) {
+      cache_keys_used.push_back(keyHash);
+    }
   }
 
-  check(sqlite3_reset(load_stmt));
-
-  if (loadSucceeded) {
-    cache_keys_used.push_back(keyHash);
+#if defined(AURORA_CACHE_USE_ZSTD)
+  if (needDecompress) {
+    const auto zstdRet = ZSTD_decompress(value, valueSize, load_compress_buf.data(), compBytes);
+    if (ZSTD_isError(zstdRet)) {
+      Log.error("zstd decompression error: {}", ZSTD_getErrorName(zstdRet));
+      return 0;
+    }
+    if (zstdRet != foundSize) {
+      Log.error("zstd decompression size mismatch: expected {}, got {}", foundSize, zstdRet);
+      return 0;
+    }
   }
+#endif
 
   return foundSize;
 }
 
 void store_to_cache(void const* key, size_t keySize, void const* value, size_t valueSize, void*) {
+  // Hash and compress outside the mutex so parallel pipeline compilers never serialize on ZSTD.
+  const auto keyHash = XXH128(key, keySize, 0);
+  const void* storedValue = value;
+  sqlite3_uint64 storedValueSize = valueSize;
+  int compressed = 0;
+#if defined(AURORA_CACHE_USE_ZSTD)
+  thread_local std::vector<uint8_t> tls_compress_buf;
+  const auto bound = ZSTD_compressBound(valueSize);
+
+  if (ZSTD_isError(bound)) {
+    Log.error("Failed to calculate ZSTD_compressBound: {}", ZSTD_getErrorName(bound));
+    return;
+  }
+
+  if (tls_compress_buf.size() < bound) {
+    tls_compress_buf.resize(bound);
+  }
+
+  // Level 1 is ~2x faster than default level 3 with nearly identical ratio on binary shader blobs.
+  const auto compressRet = ZSTD_compress(tls_compress_buf.data(), tls_compress_buf.size(), value, valueSize, 1);
+
+  if (ZSTD_isError(compressRet)) {
+    Log.error("ZSTD compression error: {}", ZSTD_getErrorName(compressRet));
+    return;
+  }
+
+  if (compressRet < valueSize) {
+    storedValue = tls_compress_buf.data();
+    storedValueSize = compressRet;
+    compressed = 1;
+  }
+#endif
+
   std::lock_guard lock(cache_mutex);
 
   if (!cache_init()) {
@@ -362,36 +410,6 @@ void store_to_cache(void const* key, size_t keySize, void const* value, size_t v
     return;
   }
 
-  const void* storedValue = value;
-  sqlite3_uint64 storedValueSize = valueSize;
-  int compressed = 0;
-#if defined(AURORA_CACHE_USE_ZSTD)
-  const auto bound = ZSTD_compressBound(valueSize);
-
-  if (ZSTD_isError(bound)) {
-    Log.error("Failed to calculate ZSTD_compressBound: {}", ZSTD_getErrorName(bound));
-    return;
-  }
-
-  if (compress_buffer.size() < bound) {
-    compress_buffer.resize(bound);
-  }
-
-  const auto compressRet = ZSTD_compress(compress_buffer.data(), compress_buffer.size(), value, valueSize, 0);
-
-  if (ZSTD_isError(compressRet)) {
-    Log.error("ZSTD compression error: {}", ZSTD_getErrorName(compressRet));
-    return;
-  }
-
-  if (compressRet < valueSize) {
-    storedValue = compress_buffer.data();
-    storedValueSize = compressRet;
-    compressed = 1;
-  }
-#endif
-
-  const auto keyHash = XXH128(key, keySize, 0);
   check(sqlite3_bind_blob64(store_stmt, 1, &keyHash, sizeof(keyHash), SQLITE_TRANSIENT));
   check(
       sqlite3_bind_blob64(store_stmt, 2, storedValue, storedValueSize, compressed ? SQLITE_STATIC : SQLITE_TRANSIENT));
@@ -485,9 +503,6 @@ void cache_prune() {
 }
 
 void cache_shutdown() {
-#if defined(AURORA_CACHE_USE_ZSTD)
-  compress_buffer.clear();
-#endif
   cache_keys_used.clear();
 
   if (load_stmt != nullptr) {

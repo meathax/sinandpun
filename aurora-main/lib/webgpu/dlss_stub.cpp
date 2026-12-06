@@ -69,6 +69,7 @@ Status status() {
 
 bool fsr_ready() noexcept { return false; }
 bool ready() noexcept { return false; }
+bool probing() noexcept { return false; }
 void shutdown() noexcept {}
 void advance_jitter(bool) noexcept {}
 void restore_native_jitter() noexcept {}

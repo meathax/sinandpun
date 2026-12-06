@@ -290,26 +290,45 @@ public:
   [[nodiscard]] bool owned() const noexcept { return m_owned; }
   [[nodiscard]] bool empty() const noexcept { return m_length == 0; }
 
-  void append(const void* data, size_t size) {
-    resize(m_length + size, false);
-    memcpy(m_data + m_length, data, size);
-    m_length += size;
+  __attribute__((always_inline)) inline void append(const void* data, size_t size) {
+    if (size == 0) [[unlikely]] {
+      return;
+    }
+    const size_t newLen = m_length + size;
+    if (newLen > m_capacity) [[unlikely]] {
+      grow(newLen);
+    }
+    std::memcpy(m_data + m_length, data, size);
+    m_length = newLen;
   }
 
   template <typename T>
-  void append(const T& obj) {
+  __attribute__((always_inline)) inline void append(const T& obj) {
     append(&obj, sizeof(T));
   }
 
-  void append_zeroes(size_t size) {
-    resize(m_length + size, true);
-    m_length += size;
+  __attribute__((always_inline)) inline void append_zeroes(size_t size) {
+    if (size == 0) [[unlikely]] {
+      return;
+    }
+    const size_t newLen = m_length + size;
+    if (newLen > m_capacity) [[unlikely]] {
+      grow(newLen);
+    }
+    std::memset(m_data + m_length, 0, size);
+    m_length = newLen;
   }
 
   // Caller must initialize the entire appended range before exposing it.
-  void append_uninitialized(size_t size) {
-    resize(m_length + size, false);
-    m_length += size;
+  __attribute__((always_inline)) inline void append_uninitialized(size_t size) {
+    if (size == 0) [[unlikely]] {
+      return;
+    }
+    const size_t newLen = m_length + size;
+    if (newLen > m_capacity) [[unlikely]] {
+      grow(newLen);
+    }
+    m_length = newLen;
   }
 
   void release() {
@@ -337,16 +356,12 @@ private:
   size_t m_capacity = 0;
   bool m_owned = true;
 
-  void resize(size_t size, bool zeroed) {
-    if (size == 0) {
-      clear();
-      return;
-    }
+  __attribute__((noinline)) void grow(size_t size) {
     if (m_data == nullptr) {
       m_data = static_cast<uint8_t*>(malloc(size));
       m_owned = true;
       m_capacity = size;
-    } else if (size > m_capacity) {
+    } else {
       if (!m_owned) {
         fprintf(stderr, "ByteBuffer overflow: %zu bytes requested, mapped capacity %zu\n", size, m_capacity);
         abort();
@@ -354,6 +369,16 @@ private:
       const size_t capacity = std::max(size, m_capacity * 2);
       m_data = static_cast<uint8_t*>(realloc(m_data, capacity));
       m_capacity = capacity;
+    }
+  }
+
+  void resize(size_t size, bool zeroed) {
+    if (size == 0) {
+      clear();
+      return;
+    }
+    if (size > m_capacity) {
+      grow(size);
     }
     // Reused capacity holds stale bytes, so zero exactly the newly exposed range.
     if (zeroed && size > m_length) {

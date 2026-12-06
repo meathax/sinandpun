@@ -566,11 +566,14 @@ static void fill_uniform(ByteBuffer& buf, const ShaderInfo& info) noexcept {
   }
 }
 
+static ByteBuffer s_lastUniformBuf;
+
 gfx::Range build_uniform(const ShaderInfo& info) noexcept {
   ZoneScoped;
-  static ByteBuffer buf;
-  buf.clear();
-  fill_uniform(buf, info);
-  return gfx::push_uniform(buf.data(), buf.size());
+  s_lastUniformBuf.clear();
+  fill_uniform(s_lastUniformBuf, info);
+  return gfx::push_uniform(s_lastUniformBuf.data(), s_lastUniformBuf.size());
 }
+
+const uint8_t* last_uniform_data() noexcept { return s_lastUniformBuf.data(); }
 } // namespace aurora::gx

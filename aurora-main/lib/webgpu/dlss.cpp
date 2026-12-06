@@ -197,6 +197,7 @@ struct Runtime {
   ComPtr<ID3D12Device> device;
   ComPtr<ID3D12CommandQueue> queue;
   ComPtr<ID3D12Fence> fence; // shared with Dawn; value = completed DLSS submissions
+  HANDLE fenceEvent = nullptr;
   ComPtr<ID3D12CommandAllocator> allocator[3];
   uint64_t allocatorFence[3] = {0, 0, 0};
   ComPtr<ID3D12GraphicsCommandList> list;
@@ -212,6 +213,10 @@ struct Runtime {
   ~Runtime() {
     // a joinable std::thread must not be destroyed (shutdown() normally joins it)
     if (initThread.joinable()) initThread.join();
+    if (fenceEvent) {
+      CloseHandle(fenceEvent);
+      fenceEvent = nullptr;
+    }
   }
 };
 Runtime g_rt;
@@ -683,6 +688,21 @@ struct Instance {
   wgpu::Texture sharpTex;
   wgpu::TextureView sharpView;
   MotionFlow flow;
+  bool flowReady = false;
+  // Cached Dawn bind groups & last uniform payloads (avoids per-frame CreateBindGroup/WriteBuffer churn).
+  WGPUTextureView colorBindKey = nullptr;
+  wgpu::BindGroup colorBindGroup;
+  WGPUTextureView depthBindKey = nullptr;
+  wgpu::BindGroup depthBindGroup;
+  WGPUTextureView velocityBindKey = nullptr;
+  wgpu::BindGroup velocityBindGroup;
+  wgpu::BindGroup casBindGroup;
+  std::array<float, 8> lastDepthMapping{};
+  bool hasDepthMapping = false;
+  std::array<float, 8> lastVelocityMapping{};
+  bool hasVelocityMapping = false;
+  float lastCasSharpness = -1.f;
+  std::vector<FenceWait> waitsScratch;
   bool hadSceneDepth = false;
   bool needReset = true;
   bool optionsSet = false;
@@ -717,13 +737,18 @@ ComPtr<ID3D12CommandAllocator> fgAllocators[3];
 unsigned measuredFrames{}, measuredPresents{}, generatedAge{120};
 bool fgOn{}, fgCaptured{}, fgShown{}, fgFailed{};
 void stop_fg();
+void wait_for_fence(uint64_t value) {
+  if (!g_rt.fence || g_rt.fence->GetCompletedValue() >= value) return;
+  if (!g_rt.fenceEvent) g_rt.fenceEvent = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+  if (g_rt.fenceEvent) {
+    g_rt.fence->SetEventOnCompletion(value, g_rt.fenceEvent);
+    WaitForSingleObject(g_rt.fenceEvent, 2000);
+  }
+}
+
 void wait_idle() {
   if (!g_rt.queue || !g_rt.fence) return;
-  if (g_rt.fence->GetCompletedValue() >= g_rt.signaled) return;
-  const HANDLE e = CreateEventW(nullptr, FALSE, FALSE, nullptr);
-  g_rt.fence->SetEventOnCompletion(g_rt.signaled, e);
-  WaitForSingleObject(e, 2000);
-  CloseHandle(e);
+  wait_for_fence(g_rt.signaled);
 }
 
 void destroy_instance() {
@@ -809,7 +834,8 @@ bool create_instance(const DispatchParams& p) {
     log(2, "DLSS: shared texture creation failed");
     return false;
   }
-  if (!inst->flow.init(g_rt.dawn) || !inst->flow.resize(p.renderWidth, p.renderHeight)) return false;
+  // MotionFlow (3 compute/render pipelines + 5-level optical flow pyramid) is initialized lazily
+  // only when optical flow is actually needed (skipped when GX motion vectors are active).
   const wgpu::TextureDescriptor sd{.label = "DLSS sharpened output",
                                    .usage = U::RenderAttachment | U::TextureBinding | U::CopySrc,
                                    .size = {aow, aoh, 1},
@@ -955,12 +981,7 @@ bool run_dlss(Instance& inst, const DispatchParams& p, const std::vector<FenceWa
   for (const auto& w : waits) g_rt.queue->Wait(w.fence.Get(), w.value);
 
   const uint32_t slot = g_rt.frameIndex % 3;
-  if (g_rt.fence->GetCompletedValue() < g_rt.allocatorFence[slot]) {
-    const HANDLE e = CreateEventW(nullptr, FALSE, FALSE, nullptr);
-    g_rt.fence->SetEventOnCompletion(g_rt.allocatorFence[slot], e);
-    WaitForSingleObject(e, 2000);
-    CloseHandle(e);
-  }
+  wait_for_fence(g_rt.allocatorFence[slot]);
   g_rt.allocator[slot]->Reset();
   g_rt.list->Reset(g_rt.allocator[slot].Get(), nullptr);
 
@@ -1011,6 +1032,8 @@ bool fsr_ready() noexcept { return g_rt.fsrAvailable.load(); }
 
 bool ready() noexcept { return g_rt.state.load(std::memory_order_acquire) == State::Ready; }
 
+bool probing() noexcept { return g_rt.state.load(std::memory_order_acquire) == State::Probing; }
+
 Status status() {
   Status s;
   s.state = g_rt.state.load(std::memory_order_acquire);
@@ -1031,6 +1054,10 @@ void shutdown() noexcept {
   for (auto& a : g_rt.allocator) a.Reset();
   g_rt.queue.Reset();
   g_rt.fence.Reset();
+  if (g_rt.fenceEvent) {
+    CloseHandle(g_rt.fenceEvent);
+    g_rt.fenceEvent = nullptr;
+  }
   if (g_rt.slLoaded) {
     slShutdown();
     g_rt.slLoaded = false;
@@ -1085,7 +1112,7 @@ bool dispatch(wgpu::CommandEncoder& encoder, const DispatchParams& p, Output& ou
   Instance& inst = *g_instance;
   if (reset) {
     inst.needReset = true;
-    inst.flow.invalidate_history();
+    if (inst.flowReady) inst.flow.invalidate_history();
   }
 
   if (static_cast<bool>(p.depth) != inst.hadSceneDepth) inst.needReset = true;
@@ -1098,14 +1125,18 @@ bool dispatch(wgpu::CommandEncoder& encoder, const DispatchParams& p, Output& ou
 
   // 1. Dawn: copy the game image into the shared input, build the motion vectors, clear the constant depth once.
   {
-    const std::array entries{wgpu::BindGroupEntry{.binding = 0, .textureView = p.color}};
-    const wgpu::BindGroupDescriptor bg{.layout = g_pipes.blitLayout, .entryCount = entries.size(), .entries = entries.data()};
+    if (inst.colorBindKey != p.color.Get() || !inst.colorBindGroup) {
+      const std::array entries{wgpu::BindGroupEntry{.binding = 0, .textureView = p.color}};
+      const wgpu::BindGroupDescriptor bg{.layout = g_pipes.blitLayout, .entryCount = entries.size(), .entries = entries.data()};
+      inst.colorBindGroup = g_rt.dawn.CreateBindGroup(&bg);
+      inst.colorBindKey = p.color.Get();
+    }
     const wgpu::RenderPassColorAttachment attachment{.view = inst.color.view, .loadOp = wgpu::LoadOp::Clear,
                                                      .storeOp = wgpu::StoreOp::Store, .clearValue = {0, 0, 0, 1}};
     const wgpu::RenderPassDescriptor rd{.label = "DLSS input copy", .colorAttachmentCount = 1, .colorAttachments = &attachment};
     auto pass = encoder.BeginRenderPass(&rd);
     pass.SetPipeline(g_pipes.blit);
-    pass.SetBindGroup(0, g_rt.dawn.CreateBindGroup(&bg));
+    pass.SetBindGroup(0, inst.colorBindGroup);
     pass.Draw(3);
     pass.End();
   }
@@ -1115,13 +1146,21 @@ bool dispatch(wgpu::CommandEncoder& encoder, const DispatchParams& p, Output& ou
     const wgpu::RenderPassDescriptor rd{.label = "DLSS depth init", .colorAttachmentCount = 1, .colorAttachments = &attachment};
     auto pass = encoder.BeginRenderPass(&rd);
     if (p.depth) {
-      const float mapping[8]{p.depthRect[0], p.depthRect[1], p.depthRect[2], p.depthRect[3], p.reversedDepth ? 1.f : 0.f};
-      g_rt.dawnQueue.WriteBuffer(g_pipes.depthUniform, 0, mapping, sizeof mapping);
-      const std::array entries{wgpu::BindGroupEntry{.binding=0, .textureView=p.depth},
-                               wgpu::BindGroupEntry{.binding=1, .buffer=g_pipes.depthUniform, .size=sizeof mapping}};
-      const wgpu::BindGroupDescriptor bind{.layout=g_pipes.depthLayout, .entryCount=entries.size(), .entries=entries.data()};
+      const std::array<float, 8> mapping{p.depthRect[0], p.depthRect[1], p.depthRect[2], p.depthRect[3], p.reversedDepth ? 1.f : 0.f};
+      if (!inst.hasDepthMapping || inst.lastDepthMapping != mapping) {
+        g_rt.dawnQueue.WriteBuffer(g_pipes.depthUniform, 0, mapping.data(), sizeof mapping);
+        inst.lastDepthMapping = mapping;
+        inst.hasDepthMapping = true;
+      }
+      if (inst.depthBindKey != p.depth.Get() || !inst.depthBindGroup) {
+        const std::array entries{wgpu::BindGroupEntry{.binding=0, .textureView=p.depth},
+                                 wgpu::BindGroupEntry{.binding=1, .buffer=g_pipes.depthUniform, .size=sizeof mapping}};
+        const wgpu::BindGroupDescriptor bind{.layout=g_pipes.depthLayout, .entryCount=entries.size(), .entries=entries.data()};
+        inst.depthBindGroup = g_rt.dawn.CreateBindGroup(&bind);
+        inst.depthBindKey = p.depth.Get();
+      }
       pass.SetPipeline(g_pipes.depthCopy);
-      pass.SetBindGroup(0, g_rt.dawn.CreateBindGroup(&bind));
+      pass.SetBindGroup(0, inst.depthBindGroup);
       pass.Draw(3);
     }
     pass.End();
@@ -1140,18 +1179,33 @@ bool dispatch(wgpu::CommandEncoder& encoder, const DispatchParams& p, Output& ou
     const wgpu::RenderPassDescriptor rd{.label = "DLSS constant motion", .colorAttachmentCount = 1, .colorAttachments = &attachment};
     auto pass = encoder.BeginRenderPass(&rd);
     if (p.velocity && !inst.needReset && !constantMotion) {
-      const float mapping[8]{p.velocityRect[0],p.velocityRect[1],p.velocityRect[2],p.velocityRect[3],p.previousNativeWeight};
-      g_rt.dawnQueue.WriteBuffer(g_pipes.velocityUniform, 0, mapping, sizeof(mapping));
-      const std::array entries{wgpu::BindGroupEntry{.binding = 0, .textureView = p.velocity},
-                               wgpu::BindGroupEntry{.binding = 1, .buffer = g_pipes.velocityUniform, .size = sizeof(mapping)}};
-      const wgpu::BindGroupDescriptor bg{.layout = g_pipes.depthLayout, .entryCount = entries.size(), .entries = entries.data()};
+      const std::array<float, 8> mapping{p.velocityRect[0],p.velocityRect[1],p.velocityRect[2],p.velocityRect[3],p.previousNativeWeight};
+      if (!inst.hasVelocityMapping || inst.lastVelocityMapping != mapping) {
+        g_rt.dawnQueue.WriteBuffer(g_pipes.velocityUniform, 0, mapping.data(), sizeof(mapping));
+        inst.lastVelocityMapping = mapping;
+        inst.hasVelocityMapping = true;
+      }
+      if (inst.velocityBindKey != p.velocity.Get() || !inst.velocityBindGroup) {
+        const std::array entries{wgpu::BindGroupEntry{.binding = 0, .textureView = p.velocity},
+                                 wgpu::BindGroupEntry{.binding = 1, .buffer = g_pipes.velocityUniform, .size = sizeof(mapping)}};
+        const wgpu::BindGroupDescriptor bg{.layout = g_pipes.depthLayout, .entryCount = entries.size(), .entries = entries.data()};
+        inst.velocityBindGroup = g_rt.dawn.CreateBindGroup(&bg);
+        inst.velocityBindKey = p.velocity.Get();
+      }
       pass.SetPipeline(g_pipes.velocityCopy);
-      pass.SetBindGroup(0, g_rt.dawn.CreateBindGroup(&bg));
+      pass.SetBindGroup(0, inst.velocityBindGroup);
       pass.Draw(3);
     }
     pass.End();
-    inst.flow.invalidate_history();
+    if (inst.flowReady) inst.flow.invalidate_history();
   } else {
+    if (!inst.flowReady) {
+      if (!inst.flow.init(g_rt.dawn) || !inst.flow.resize(inst.rw, inst.rh)) {
+        fail_current("optical flow initialization failed");
+        return false;
+      }
+      inst.flowReady = true;
+    }
     inst.flow.encode(encoder, inst.color.view, inst.mv.view, inst.needReset, jx - inst.prevJitter[0],
                      jy - inst.prevJitter[1]);
   }
@@ -1199,7 +1253,8 @@ bool dispatch(wgpu::CommandEncoder& encoder, const DispatchParams& p, Output& ou
           readback.Unmap();
         });
   }
-  std::vector<FenceWait> waits;
+  auto& waits = inst.waitsScratch;
+  waits.clear();
   end_access(inst.color, waits);
   end_access(inst.mv, waits);
   end_access(inst.depth, waits);
@@ -1220,17 +1275,23 @@ bool dispatch(wgpu::CommandEncoder& encoder, const DispatchParams& p, Output& ou
 
   Output result;
   if (p.sharpness > 0.01f) {
-    const float u[4] = {p.sharpness, 0, 0, 0};
-    g_rt.dawnQueue.WriteBuffer(g_pipes.casUniform, 0, u, sizeof u);
-    const std::array entries{wgpu::BindGroupEntry{.binding = 0, .textureView = inst.out.view},
-                             wgpu::BindGroupEntry{.binding = 1, .buffer = g_pipes.casUniform, .size = 16}};
-    const wgpu::BindGroupDescriptor bg{.layout = g_pipes.casLayout, .entryCount = entries.size(), .entries = entries.data()};
+    if (inst.lastCasSharpness != p.sharpness) {
+      const float u[4] = {p.sharpness, 0, 0, 0};
+      g_rt.dawnQueue.WriteBuffer(g_pipes.casUniform, 0, u, sizeof u);
+      inst.lastCasSharpness = p.sharpness;
+    }
+    if (!inst.casBindGroup) {
+      const std::array entries{wgpu::BindGroupEntry{.binding = 0, .textureView = inst.out.view},
+                               wgpu::BindGroupEntry{.binding = 1, .buffer = g_pipes.casUniform, .size = 16}};
+      const wgpu::BindGroupDescriptor bg{.layout = g_pipes.casLayout, .entryCount = entries.size(), .entries = entries.data()};
+      inst.casBindGroup = g_rt.dawn.CreateBindGroup(&bg);
+    }
     const wgpu::RenderPassColorAttachment attachment{.view = inst.sharpView, .loadOp = wgpu::LoadOp::Clear,
                                                      .storeOp = wgpu::StoreOp::Store, .clearValue = {0, 0, 0, 1}};
     const wgpu::RenderPassDescriptor rd{.label = "DLSS sharpen", .colorAttachmentCount = 1, .colorAttachments = &attachment};
     auto pass = encoder.BeginRenderPass(&rd);
     pass.SetPipeline(g_pipes.cas);
-    pass.SetBindGroup(0, g_rt.dawn.CreateBindGroup(&bg));
+    pass.SetBindGroup(0, inst.casBindGroup);
     pass.Draw(3);
     pass.End();
     result.texture = inst.sharpTex;

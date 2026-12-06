@@ -813,6 +813,14 @@ void end_frame(EndFrameCallback callback) {
     auto& packet = g_framePackets[frameSlot];
     g_stagingBuffers[stagingSlot].Unmap();
     g_mappingStates[stagingSlot].store(BufferMapState::Unmapped, std::memory_order_release);
+    if (packet.verts.size() != 0 || packet.uniforms.size() != 0 || packet.indices.size() != 0 ||
+        packet.storage.size() != 0) {
+      const wgpu::CommandEncoderDescriptor uploadDesc{.label = "Staging buffers upload"};
+      auto uploadEncoder = g_device.CreateCommandEncoder(&uploadDesc);
+      detail::encode_staging_buffers(uploadEncoder, packet);
+      const auto uploadCmd = uploadEncoder.Finish();
+      g_queue.Submit(1, &uploadCmd);
+    }
     auto encoder = std::move(packet.encoder);
     const auto stats = packet.stats;
     auto afterSubmitCallbacks = std::move(packet.afterSubmitCallbacks);

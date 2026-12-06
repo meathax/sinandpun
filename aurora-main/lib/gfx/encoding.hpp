@@ -14,6 +14,7 @@ void render_presentation_hud(const wgpu::CommandEncoder& encoder, const PixelPer
 
 namespace detail {
 void encode_op(wgpu::CommandEncoder& encoder, FramePacket& frame, const FrameOp& op);
+void encode_staging_buffers(wgpu::CommandEncoder& cmd, const FramePacket& frame);
 void encode_full_staging_copy(wgpu::CommandEncoder& cmd, FramePacket& frame);
 void encode_replay_op(wgpu::CommandEncoder& cmd, FramePacket& frame, const FrameOp& op);
 void capture_scene_texture_after(wgpu::CommandEncoder& cmd, FramePacket& frame);

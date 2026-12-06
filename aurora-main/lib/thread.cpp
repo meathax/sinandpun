@@ -165,6 +165,46 @@ bool apply_cache_domain(const CacheDomain& domain) noexcept {
   return set_current_thread_affinity(set);
 }
 #elif defined(_WIN32)
+// Mask of logical processors in `group` belonging to the highest EfficiencyClass (P-cores on
+// hybrid CPUs such as Intel 12th/13th/14th gen). Returns 0 on uniform CPUs or if unavailable.
+KAFFINITY hybrid_pcore_mask(WORD group) noexcept {
+  DWORD size = 0;
+  GetLogicalProcessorInformationEx(RelationProcessorCore, nullptr, &size);
+  if (size == 0 || GetLastError() != ERROR_INSUFFICIENT_BUFFER) {
+    return 0;
+  }
+  std::vector<uint8_t> buffer(size);
+  auto* first = reinterpret_cast<PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX>(buffer.data());
+  if (!GetLogicalProcessorInformationEx(RelationProcessorCore, first, &size)) {
+    return 0;
+  }
+  BYTE minClass = 255, maxClass = 0;
+  for (size_t off = 0; off < size;) {
+    const auto* info = reinterpret_cast<PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX>(buffer.data() + off);
+    if (info->Size == 0) break;
+    minClass = std::min(minClass, info->Processor.EfficiencyClass);
+    maxClass = std::max(maxClass, info->Processor.EfficiencyClass);
+    off += info->Size;
+  }
+  if (minClass == maxClass) {
+    return 0; // uniform CPU (all cores equal)
+  }
+  KAFFINITY pcoreMask = 0;
+  for (size_t off = 0; off < size;) {
+    const auto* info = reinterpret_cast<PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX>(buffer.data() + off);
+    if (info->Size == 0) break;
+    if (info->Processor.EfficiencyClass == maxClass) {
+      for (WORD g = 0; g < info->Processor.GroupCount; ++g) {
+        if (info->Processor.GroupMask[g].Group == group) {
+          pcoreMask |= info->Processor.GroupMask[g].Mask;
+        }
+      }
+    }
+    off += info->Size;
+  }
+  return pcoreMask;
+}
+
 std::optional<CacheDomain> find_cache_domain() {
   PROCESSOR_NUMBER currentProcessor{};
   GetCurrentProcessorNumberEx(&currentProcessor);
@@ -181,6 +221,8 @@ std::optional<CacheDomain> find_cache_domain() {
     return std::nullopt;
   }
 
+  const KAFFINITY pcoreMask = hybrid_pcore_mask(currentProcessor.Group);
+
   CacheDomain best;
   size_t offset = 0;
   while (offset < bufferSize) {
@@ -193,6 +235,11 @@ std::optional<CacheDomain> find_cache_domain() {
       KAFFINITY mask = cache.GroupMask.Mask;
       if (GetThreadGroupAffinity(GetCurrentThread(), &allowed) && allowed.Group == cache.GroupMask.Group) {
         mask &= allowed.Mask;
+      }
+      // On hybrid CPUs (e.g. P-cores + E-cores sharing L3), keep SharedCache real-time threads
+      // on P-cores so Windows Thread Director never demotes the FIFO/render threads to E-cores.
+      if (pcoreMask != 0 && (mask & pcoreMask) != 0) {
+        mask &= pcoreMask;
       }
 
       CacheDomain candidate;
@@ -289,7 +336,31 @@ void set_current(const Options& options) noexcept {
 #endif
   }
 
+#if defined(_WIN32)
+  if (options.priority == Priority::High) {
+    // Match the runtime's THREAD_PRIORITY_ABOVE_NORMAL (+1) instead of SDL's THREAD_PRIORITY_HIGHEST (+2)
+    // so Aurora threads stay co-equal with GX/guest workers without starving D3D12/driver/compiler threads.
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+    // Disable EcoQoS power throttling on real-time frame-critical threads.
+    struct {
+      ULONG Version;
+      ULONG ControlMask;
+      ULONG StateMask;
+    } state{1, 0x1 /*THREAD_POWER_THROTTLING_EXECUTION_SPEED*/, 0};
+    using SetThreadInformation_t = BOOL(WINAPI*)(HANDLE, int, LPVOID, DWORD);
+    static const auto setThreadInfo = reinterpret_cast<SetThreadInformation_t>(
+        reinterpret_cast<void*>(GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "SetThreadInformation")));
+    if (setThreadInfo) {
+      setThreadInfo(GetCurrentThread(), 1 /*ThreadPowerThrottling*/, &state, sizeof state);
+    }
+  } else if (options.priority == Priority::Low) {
+    SDL_SetCurrentThreadPriority(SDL_THREAD_PRIORITY_LOW);
+  }
+  // Leave Priority::Normal untouched on Windows so pre-configured MMCSS/ABOVE_NORMAL host threads
+  // (such as the main thread) are not accidentally downgraded back to THREAD_PRIORITY_NORMAL.
+#else
   SDL_SetCurrentThreadPriority(to_sdl_priority(options.priority));
+#endif
   if (options.affinity == Affinity::SharedCache) {
     pin_shared_cache();
   }

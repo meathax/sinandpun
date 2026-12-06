@@ -130,6 +130,7 @@ std::string pass_label(std::string_view kind) {
 }
 
 wgpu::Texture velocityTarget, resolvedVelocity;
+wgpu::TextureView velocityTargetView, resolvedVelocityView;
 
 void set_efb_targets(RenderPass& pass) {
   const auto layout = scene_render_target_layout();
@@ -156,16 +157,19 @@ void set_efb_targets(RenderPass& pass) {
             .size = size, .format = color.format, .sampleCount = samples};
         if (samples == 1) desc.usage |= wgpu::TextureUsage::CopySrc;
         velocityTarget = webgpu::g_device.CreateTexture(&desc);
+        velocityTargetView = velocityTarget.CreateView();
         resolvedVelocity = {};
+        resolvedVelocityView = {};
         if (samples > 1) {
           desc.sampleCount = 1;
           desc.usage |= wgpu::TextureUsage::CopySrc;
           resolvedVelocity = webgpu::g_device.CreateTexture(&desc);
+          resolvedVelocityView = resolvedVelocity.CreateView();
         }
       }
       color.size = size;
-      color.view = velocityTarget.CreateView();
-      if (resolvedVelocity) color.resolveView = resolvedVelocity.CreateView();
+      color.view = velocityTargetView;
+      if (resolvedVelocityView) color.resolveView = resolvedVelocityView;
       pass.velocitySource = resolvedVelocity ? resolvedVelocity : velocityTarget;
     } else {
       AURORA_ASSERT(false, "Scene render-target attachment {} has no backing texture", i);
@@ -229,6 +233,7 @@ struct PassSnapshotEntry {
   webgpu::TextureWithSampler depth; // R32Float raw depth
   webgpu::TextureWithSampler normal;
   wgpu::Texture velocity;
+  wgpu::TextureView velocityView;
 };
 struct PassSnapshotPool {
   std::vector<PassSnapshotEntry> entries;
@@ -310,15 +315,17 @@ PassSnapshotEntry& acquire_pass_snapshot(uint32_t width, uint32_t height, bool w
 wgpu::TextureView snapshot_velocity(RenderPass& pass) {
   if (!pass.velocitySource) return {};
   const auto size = pass.colorAttachments[SceneColorAttachmentIndex].size;
-  auto& snapshot = acquire_pass_snapshot(size.width, size.height, false, false, false).velocity;
+  auto& entry = acquire_pass_snapshot(size.width, size.height, false, false, false);
+  auto& snapshot = entry.velocity;
   if (!snapshot || snapshot.GetWidth() != size.width || snapshot.GetHeight() != size.height) {
     const wgpu::TextureDescriptor desc{.label = "Display velocity snapshot",
         .usage = wgpu::TextureUsage::CopyDst | wgpu::TextureUsage::TextureBinding,
         .size = size, .format = wgpu::TextureFormat::RGBA16Float};
     snapshot = webgpu::g_device.CreateTexture(&desc);
+    entry.velocityView = snapshot.CreateView();
   }
   pass.velocitySnapshot = snapshot;
-  return snapshot.CreateView();
+  return entry.velocityView;
 }
 
 void snapshot_current_pass_color(webgpu::TextureWithSampler& output, wgpu::TextureView& depth) {
@@ -398,6 +405,21 @@ Range push(ByteBuffer& target, const uint8_t* data, size_t length, size_t alignm
   const auto begin = target.size();
   if (length > 0) {
     target.append(data, length);
+  }
+  return {static_cast<uint32_t>(begin), static_cast<uint32_t>(length)};
+}
+
+Range map_uninitialized(ByteBuffer& target, size_t length, size_t alignment) {
+  if (alignment != 0) {
+    const size_t begin = target.size();
+    const size_t alignedBegin = AURORA_ALIGN(begin, alignment);
+    if (alignedBegin > begin) {
+      target.append_zeroes(alignedBegin - begin);
+    }
+  }
+  const auto begin = target.size();
+  if (length > 0) {
+    target.append_uninitialized(length);
   }
   return {static_cast<uint32_t>(begin), static_cast<uint32_t>(length)};
 }
@@ -669,7 +691,11 @@ void submit_bvh_job(std::shared_ptr<BvhJob> job) {
       std::thread([this] {
         // The render worker joins this build before encoding the lit pass, so it must not wait behind
         // normal-priority work.
-        thread::set_current({.name = "Aurora Scene BVH", .priority = thread::Priority::High});
+        thread::set_current({
+            .name = "Aurora Scene BVH",
+            .priority = thread::Priority::High,
+            .affinity = thread::Affinity::SharedCache,
+        });
         for (;;) {
           std::shared_ptr<BvhJob> next;
           {
@@ -977,7 +1003,9 @@ RecordedFrame end_recording() {
 
 void shutdown_recording() {
   velocityTarget = {};
+  velocityTargetView = {};
   resolvedVelocity = {};
+  resolvedVelocityView = {};
   clear_scene_texture_pool();
   for (auto& pool : g_passSnapshotPools) {
     pool = {};
@@ -1818,7 +1846,7 @@ std::pair<std::span<uint8_t>, Range> map_uniform(size_t length) {
     return {};
   }
   auto& uniforms = current_frame_packet().uniforms;
-  const auto range = map(uniforms, length, resources().limits.minUniformBufferOffsetAlignment);
+  const auto range = map_uninitialized(uniforms, length, resources().limits.minUniformBufferOffsetAlignment);
   return {std::span{uniforms.data() + range.offset, range.size}, range};
 }
 
@@ -1866,12 +1894,16 @@ Range push_storage(const uint8_t* data, size_t length) {
 Range push_texture_data(const uint8_t* data, u32 bytesPerRow, u32 rowsPerImage) {
   // For CopyBufferToTexture, we need an alignment of 256 per row (see Dawn kTextureBytesPerRowAlignment)
   const auto copyBytesPerRow = AURORA_ALIGN(bytesPerRow, 256);
-  const auto range = map(current_frame_packet().textureUpload, copyBytesPerRow * rowsPerImage, 0);
+  const auto range = map_uninitialized(current_frame_packet().textureUpload, size_t(copyBytesPerRow) * rowsPerImage, 0);
   u8* dst = current_frame_packet().textureUpload.data() + range.offset;
-  for (u32 i = 0; i < rowsPerImage; ++i) {
-    memcpy(dst, data, bytesPerRow);
-    data += bytesPerRow;
-    dst += copyBytesPerRow;
+  if (copyBytesPerRow == bytesPerRow) {
+    memcpy(dst, data, size_t(bytesPerRow) * rowsPerImage);
+  } else {
+    for (u32 i = 0; i < rowsPerImage; ++i) {
+      memcpy(dst, data, bytesPerRow);
+      data += bytesPerRow;
+      dst += copyBytesPerRow;
+    }
   }
   return range;
 }

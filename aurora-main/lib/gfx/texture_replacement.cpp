@@ -77,6 +77,8 @@ struct ReplacementEntry {
   std::shared_ptr<VirtualReadState> virtualReadState;
   std::optional<gfx::ConvertedTexture> thumbnail;
   bool thumbnailIncludesBase = false;
+  bool hasMaterialMap = true;
+  bool hasSidecarMips = true;
 };
 
 enum class Tier {
@@ -101,6 +103,8 @@ struct EntryLoadSnapshot {
   std::string virtualPath;
   VirtualFileSource source;
   std::shared_ptr<VirtualReadState> virtualReadState;
+  bool hasMaterialMap = true;
+  bool hasSidecarMips = true;
 };
 
 struct LoadJob {
@@ -155,7 +159,9 @@ struct ActiveUpload {
   LoadCompletion completion;
   gfx::TextureHandle handle;
   gfx::ChunkedUploadCursor cursor;
+  gfx::ChunkedUploadCursor companionCursor;
   uint64_t bytes = 0;
+  bool mainDone = false;
 };
 std::vector<ActiveUpload> s_activeUploads;
 // Preload: every file replacement is loaded and published up front (low priority, with backpressure) so no
@@ -171,8 +177,8 @@ bool preload_enabled() {
   }();
   return on;
 }
-constexpr uint64_t kChunkedUploadThreshold = 8ull << 20;
-constexpr uint64_t kChunkedUploadFrameBudget = 6ull << 20;
+constexpr uint64_t kChunkedUploadThreshold = 2ull << 20;
+constexpr uint64_t kChunkedUploadFrameBudget = 2ull << 20;
 constexpr size_t kMaxActiveUploads = 2;
 std::unordered_map<uint64_t, uint64_t> s_pendingFullLoads;
 std::unordered_set<uint64_t> s_pendingThumbnailLoads;
@@ -180,6 +186,22 @@ std::vector<thread::Thread> s_workers;
 uint64_t s_requestSequence = 0;
 bool s_workersPaused = false;
 uint32_t s_workerCountOverride = 0;
+
+struct TextureDumpJob {
+  TextureSourceKey key;
+  u32 gxFormat = 0;
+  uint32_t width = 0;
+  uint32_t height = 0;
+  std::vector<uint8_t> texBytes;
+  bool isPalette = false;
+  GXTlutFmt tlutFormat = GX_TL_IA8;
+  uint16_t tlutEntries = 0;
+  std::vector<uint8_t> tlutBytes;
+};
+std::mutex s_dumpMutex;
+std::condition_variable s_dumpCv;
+std::deque<TextureDumpJob> s_dumpJobs;
+thread::Thread s_dumpWorker;
 
 const ReplacementEntry* find_selected_entry_locked(const ReplacementKey& key) noexcept;
 ReplacementEntry* find_entry_locked(const ReplacementKey& key, uint64_t id) noexcept;
@@ -239,6 +261,7 @@ std::vector<std::string> path_components(const std::filesystem::path& root, cons
 struct ReplacementCandidate {
   std::filesystem::path path;
   std::vector<std::string> components;
+  uint64_t fileSize = 0;
 };
 
 bool compare_replacement_candidates(const ReplacementCandidate& lhs, const ReplacementCandidate& rhs) noexcept {
@@ -562,11 +585,15 @@ bool validate_texture_size(wgpu::TextureFormat format, uint32_t width, uint32_t 
 
 struct FileTextureSource {
   const std::filesystem::path& path;
+  bool checkSidecarMips = true;
   std::filesystem::path mipPath;
 
   std::string name() const { return io::fs_path_to_string(path); }
   std::optional<gfx::ConvertedTexture> load_base() { return load_texture_file(path); }
   bool open_mip(uint32_t mipLevel) {
+    if (!checkSidecarMips) {
+      return false;
+    }
     mipPath = path.parent_path() /
               fmt::format("{}_mip{}{}", io::fs_path_to_string(path.stem()), mipLevel,
                           io::fs_path_to_string(path.extension()));
@@ -774,13 +801,13 @@ std::optional<gfx::ConvertedTexture> load_encoded_replacement(Source&& src) noex
 }
 
 std::optional<gfx::ConvertedTexture> load_file_replacement(const EntryLoadSnapshot& entry) noexcept {
-  auto texture = load_encoded_replacement(FileTextureSource{.path = entry.path});
-  if (texture) {
+  auto texture = load_encoded_replacement(FileTextureSource{.path = entry.path, .checkSidecarMips = entry.hasSidecarMips});
+  if (texture && entry.hasMaterialMap) {
     auto materialPath = entry.path;
     materialPath.replace_filename(io::fs_path_to_string(entry.path.stem()) + "_m.dds");
     std::error_code ec;
     if (std::filesystem::exists(materialPath, ec))
-      if (auto material = load_encoded_replacement(FileTextureSource{.path = materialPath}))
+      if (auto material = load_encoded_replacement(FileTextureSource{.path = materialPath, .checkSidecarMips = false}))
         texture->companion = std::make_shared<gfx::ConvertedTexture>(std::move(*material));
   }
   return texture;
@@ -804,6 +831,8 @@ EntryLoadSnapshot snapshot_entry(const ReplacementKey& key, const ReplacementEnt
       .virtualPath = entry.virtualPath,
       .source = entry.source,
       .virtualReadState = entry.virtualReadState,
+      .hasMaterialMap = entry.hasMaterialMap,
+      .hasSidecarMips = entry.hasSidecarMips,
   };
 }
 
@@ -958,6 +987,16 @@ void stop_worker_pool() {
   s_activeUploads.clear();
   s_publishBacklog = 0;
   s_preloadQueuedBytes = 0;
+  if (s_dumpWorker.joinable()) {
+    {
+      std::lock_guard lock{s_dumpMutex};
+      s_dumpJobs.clear();
+    }
+    s_dumpWorker.request_stop();
+    s_dumpCv.notify_all();
+    s_dumpWorker.join();
+    s_dumpWorker = {};
+  }
 }
 
 void queue_full_load(const EntryLoadSnapshot& entry) {
@@ -1096,7 +1135,7 @@ gfx::TextureHandle create_converted_texture_handle(const EntryLoadSnapshot& entr
   if (writeData)
     aurora::gfx::write_texture(*handle, replacement.data);
   if (replacement.companion && !replacement.companion->data.empty())
-    handle->materialMap = create_converted_texture_handle(entry, *replacement.companion);
+    handle->materialMap = create_converted_texture_handle(entry, *replacement.companion, writeData);
   return handle;
 }
 
@@ -1148,8 +1187,7 @@ void evict_replacement_cache_if_needed() noexcept {
     const auto cache = s_cacheByKey.find(key);
     const uint64_t id = cache == s_cacheByKey.end() ? 0 : cache->second.id;
     erase_cache_locked(key);
-    if (id != 0) {
-      gx::texture::invalidate_replacement(id);
+    if (id != 0 && gx::texture::invalidate_replacement(id)) {
       gx::texture::invalidate_bindings();
     }
   }
@@ -1297,31 +1335,82 @@ find_replacement_for_key_locked(const ReplacementKey& key) noexcept {
   return gfx::texture_replacement::ReplacementResult{.handle = std::move(handle), .id = entry->id};
 }
 
-bool dump_editable_texture_dds(const TextureSourceKey& key, const GXTexObj_& obj) noexcept {
-  const ArrayRef texData{static_cast<const uint8_t*>(obj.data), UINT32_MAX};
+void dump_worker_main(std::stop_token token) {
+  std::stop_callback notifyOnStop{token, [] { s_dumpCv.notify_all(); }};
+  const auto dumpRoot = io::fs_path_from_string(g_config.cachePath) / "texture_dumps";
+  io::create_directories(dumpRoot);
+  while (true) {
+    TextureDumpJob job;
+    {
+      std::unique_lock lock{s_dumpMutex};
+      s_dumpCv.wait(lock, [&] { return token.stop_requested() || !s_dumpJobs.empty(); });
+      if (token.stop_requested()) {
+        return;
+      }
+      job = std::move(s_dumpJobs.front());
+      s_dumpJobs.pop_front();
+    }
+    gfx::ConvertedTexture pixels;
+    if (job.isPalette) {
+      pixels = gfx::convert_texture_palette(job.gxFormat, job.width, job.height, 1,
+                                            {job.texBytes.data(), job.texBytes.size()}, job.tlutFormat,
+                                            job.tlutEntries, {job.tlutBytes.data(), job.tlutBytes.size()});
+    } else {
+      pixels = gfx::convert_texture(job.gxFormat, job.width, job.height, 1, {job.texBytes.data(), job.texBytes.size()});
+    }
+    const uint64_t rgbaBytes = gfx::calc_texture_size(wgpu::TextureFormat::RGBA8Unorm, job.width, job.height, 1);
+    if (pixels.data.empty() || pixels.format != wgpu::TextureFormat::RGBA8Unorm || pixels.data.size() != rgbaBytes) {
+      continue;
+    }
+    const auto path = dumpRoot / format_replacement_filename(job.key);
+    gfx::dds::write_rgba8_dds(path, job.width, job.height, pixels.data);
+  }
+}
+
+bool queue_editable_texture_dump(const TextureSourceKey& key, const GXTexObj_& obj) noexcept {
   const uint32_t texWidth = obj.width();
   const uint32_t texHeight = obj.height();
-
-  gfx::ConvertedTexture pixels;
-  if (gx::is_palette_format(obj.format())) {
-    const GXTlutObj_* tlut = get_loaded_tlut(obj);
-    if (tlut == nullptr) {
-      return false;
-    }
-    pixels = gfx::convert_texture_palette(obj.format(), texWidth, texHeight, 1, texData, tlut->format, tlut->numEntries,
-                                          tlut_bytes(*tlut));
-  } else {
-    pixels = gfx::convert_texture(obj.format(), texWidth, texHeight, 1, texData);
-  }
-
-  const uint64_t rgbaBytes = gfx::calc_texture_size(wgpu::TextureFormat::RGBA8Unorm, texWidth, texHeight, 1);
-  if (pixels.data.empty() || pixels.format != wgpu::TextureFormat::RGBA8Unorm || pixels.data.size() != rgbaBytes) {
+  const size_t texSize = gx::texture::texture_source_size(obj.format(), texWidth, texHeight, 1);
+  if (obj.data == nullptr || texSize == 0) {
     return false;
   }
 
-  const auto dumpRoot = io::fs_path_from_string(g_config.cachePath) / "texture_dumps";
-  const auto path = dumpRoot / format_replacement_filename(key);
-  return gfx::dds::write_rgba8_dds(path, texWidth, texHeight, pixels.data);
+  TextureDumpJob job;
+  job.key = key;
+  job.gxFormat = obj.format();
+  job.width = texWidth;
+  job.height = texHeight;
+  job.isPalette = gx::is_palette_format(obj.format());
+  if (job.isPalette) {
+    const GXTlutObj_* tlut = get_loaded_tlut(obj);
+    if (tlut == nullptr || tlut->data == nullptr) {
+      return false;
+    }
+    const auto tb = tlut_bytes(*tlut);
+    job.tlutFormat = tlut->format;
+    job.tlutEntries = tlut->numEntries;
+    job.tlutBytes.assign(tb.data(), tb.data() + tb.size());
+  }
+  const auto* src = static_cast<const uint8_t*>(obj.data);
+  job.texBytes.assign(src, src + texSize);
+
+  {
+    std::lock_guard lock{s_dumpMutex};
+    if (!s_dumpWorker.joinable()) {
+      s_dumpWorker = thread::Thread(
+          thread::Options{
+              .name = "Aurora texture dumper",
+              .priority = thread::Priority::Low,
+          },
+          dump_worker_main);
+    }
+    if (s_dumpJobs.size() >= 256) {
+      return false;
+    }
+    s_dumpJobs.push_back(std::move(job));
+  }
+  s_dumpCv.notify_one();
+  return true;
 }
 
 bool report_missing_key(const TextureSourceKey& key, const GXTexObj_& obj) noexcept {
@@ -1329,48 +1418,54 @@ bool report_missing_key(const TextureSourceKey& key, const GXTexObj_& obj) noexc
     return false;
   }
 
-  Log.warn("texture_replacement: missing runtime key {}", format_source_key_for_log(key));
+  static const bool debugCandidates = [] {
+    const char* v = std::getenv("AURORA_TEX_REPLACE_DEBUG");
+    return v != nullptr && *v != '\0' && *v != '0';
+  }();
+  if (debugCandidates) {
+    Log.warn("texture_replacement: missing runtime key {}", format_source_key_for_log(key));
 
-  size_t loggedCandidates = 0;
-  size_t omittedCandidates = 0;
-  for (const auto& [replacementKey, entries] : s_entriesByKey) {
-    const auto* candidate = std::get_if<TextureSourceKey>(&replacementKey);
-    if (candidate == nullptr || candidate->format != key.format || candidate->hasTlut != key.hasTlut) {
-      continue;
-    }
+    size_t loggedCandidates = 0;
+    size_t omittedCandidates = 0;
+    for (const auto& [replacementKey, entries] : s_entriesByKey) {
+      const auto* candidate = std::get_if<TextureSourceKey>(&replacementKey);
+      if (candidate == nullptr || candidate->format != key.format || candidate->hasTlut != key.hasTlut) {
+        continue;
+      }
 
-    const bool sameDimensions = candidate->width == key.width && candidate->height == key.height;
-    const bool sameTextureHash = candidate->textureHash == key.textureHash;
-    const bool sameWidth = candidate->width == key.width;
-    if (!sameDimensions && !sameTextureHash && !sameWidth) {
-      continue;
-    }
+      const bool sameDimensions = candidate->width == key.width && candidate->height == key.height;
+      const bool sameTextureHash = candidate->textureHash == key.textureHash;
+      const bool sameWidth = candidate->width == key.width;
+      if (!sameDimensions && !sameTextureHash && !sameWidth) {
+        continue;
+      }
 
-    std::string_view reason = "same width/format";
-    if (sameDimensions && sameTextureHash) {
-      reason = "same texture/dimensions";
-    } else if (sameDimensions) {
-      reason = "same dimensions";
-    } else if (sameTextureHash) {
-      reason = "same texture hash";
-    }
+      std::string_view reason = "same width/format";
+      if (sameDimensions && sameTextureHash) {
+        reason = "same texture/dimensions";
+      } else if (sameDimensions) {
+        reason = "same dimensions";
+      } else if (sameTextureHash) {
+        reason = "same texture hash";
+      }
 
-    const auto* selected = select_entry(entries);
-    if (loggedCandidates < 8) {
-      Log.warn("texture_replacement: candidate ({}) {} path={}", reason, format_source_key_for_log(*candidate),
-               selected != nullptr ? entry_path_for_log(*selected) : std::string{});
-      ++loggedCandidates;
-    } else {
-      ++omittedCandidates;
+      const auto* selected = select_entry(entries);
+      if (loggedCandidates < 8) {
+        Log.warn("texture_replacement: candidate ({}) {} path={}", reason, format_source_key_for_log(*candidate),
+                 selected != nullptr ? entry_path_for_log(*selected) : std::string{});
+        ++loggedCandidates;
+      } else {
+        ++omittedCandidates;
+      }
     }
-  }
-  if (omittedCandidates != 0) {
-    Log.warn("texture_replacement: omitted {} additional candidate(s) for missing key {}", omittedCandidates,
-             format_source_key_for_log(key));
+    if (omittedCandidates != 0) {
+      Log.warn("texture_replacement: omitted {} additional candidate(s) for missing key {}", omittedCandidates,
+               format_source_key_for_log(key));
+    }
   }
 
   if (g_config.allowTextureDumps) {
-    dump_editable_texture_dds(key, obj);
+    queue_editable_texture_dump(key, obj);
   }
   return true;
 }
@@ -1460,7 +1555,8 @@ void clear_replacement_runtime_state_locked(std::vector<std::shared_ptr<VirtualR
 bool is_source_key(const ReplacementKey& key) noexcept { return std::holds_alternative<TextureSourceKey>(key); }
 
 ReplacementRegistration register_file_replacement(TextureSourceKey key, std::filesystem::path path,
-                                                  ReplacementOptions options, bool preload = false) {
+                                                  ReplacementOptions options, bool preload = false,
+                                                  bool hasMaterialMap = true, bool hasSidecarMips = true) {
   std::lock_guard lk(s_registryMutex);
   ReplacementKey replacementKey{key};
   ReplacementRegistration registration{
@@ -1476,14 +1572,17 @@ ReplacementRegistration register_file_replacement(TextureSourceKey key, std::fil
       .kind = EntryKind::File,
       .label = fmt::format("TextureReplacement {}", io::fs_path_to_string(path.filename())),
       .path = std::move(path),
+      .hasMaterialMap = hasMaterialMap,
+      .hasSidecarMips = hasSidecarMips,
   });
   ++s_sourceEntryCount;
   const auto snapshot = snapshot_entry(replacementKey, entries.back());
-  queue_thumbnail_load(snapshot);
   erase_cache_locked(replacementKey);
   gx::clear_static_texture_cache();
   if (preload) {
     queue_preload(snapshot);
+  } else {
+    queue_thumbnail_load(snapshot);
   }
   return registration;
 }
@@ -1764,6 +1863,17 @@ ReplacementGroup load_replacement_directory(const std::filesystem::path& root, R
   }
 
   std::vector<ReplacementCandidate> candidates;
+  absl::flat_hash_set<std::string> materialMapBases;
+  absl::flat_hash_set<std::string> sidecarMipBases;
+  const auto lowerAscii = [](std::string s) {
+    for (char& ch : s) {
+      ch = static_cast<char>(ascii_lower(static_cast<unsigned char>(ch)));
+    }
+    return s;
+  };
+  const auto dirStemKey = [&](const std::filesystem::path& p, std::string_view stem) {
+    return lowerAscii(io::fs_path_to_string(p.parent_path()) + "/" + std::string(stem));
+  };
   std::error_code ec;
   for (std::filesystem::recursive_directory_iterator it(
            root,
@@ -1785,21 +1895,36 @@ ReplacementGroup load_replacement_directory(const std::filesystem::path& root, R
     }
 
     const auto extension = io::fs_path_to_string(path.extension());
-    if (!iequals_ascii(extension, ".dds") && !iequals_ascii(extension, ".png")) {
+    const bool isDds = iequals_ascii(extension, ".dds");
+    if (!isDds && !iequals_ascii(extension, ".png")) {
       continue;
     }
 
-    if (is_sidecar_mip(io::fs_path_to_string(path.stem()))) {
+    const auto stem = io::fs_path_to_string(path.stem());
+    if (is_sidecar_mip(stem)) {
+      size_t cut = stem.size();
+      while (cut > 0 && stem[cut - 1] >= '0' && stem[cut - 1] <= '9') {
+        --cut;
+      }
+      if (cut >= 4) {
+        sidecarMipBases.insert(dirStemKey(path, std::string_view(stem).substr(0, cut - 4)));
+      }
       continue;
     }
     // <name>_m.dds is the material map of <name>.dds, loaded alongside it.
-    if (const auto stem = io::fs_path_to_string(path.stem()); stem.size() > 2 && stem.ends_with("_m")) {
+    if (stem.size() > 2 && stem.ends_with("_m")) {
+      if (isDds) {
+        materialMapBases.insert(dirStemKey(path, std::string_view(stem).substr(0, stem.size() - 2)));
+      }
       continue;
     }
 
+    std::error_code sizeEc;
+    const uint64_t fileSize = it->file_size(sizeEc);
     candidates.push_back({
         .path = path,
         .components = path_components(root, path),
+        .fileSize = sizeEc ? 0u : fileSize,
     });
   }
 
@@ -1813,15 +1938,15 @@ ReplacementGroup load_replacement_directory(const std::filesystem::path& root, R
     }
     registeredKeys.insert(*parsed);
     bool preload = false;
-    if (preload_enabled()) {
-      std::error_code sizeEc;
-      const auto fileBytes = std::filesystem::file_size(candidate.path, sizeEc);
-      if (!sizeEc && s_preloadQueuedBytes + fileBytes <= kPreloadBudgetBytes) {
-        s_preloadQueuedBytes += fileBytes;
-        preload = true;
-      }
+    if (preload_enabled() && candidate.fileSize > 0 && s_preloadQueuedBytes + candidate.fileSize <= kPreloadBudgetBytes) {
+      s_preloadQueuedBytes += candidate.fileSize;
+      preload = true;
     }
-    group.registrations.push_back(register_file_replacement(*parsed, candidate.path, options, preload));
+    const auto baseKey = dirStemKey(candidate.path, io::fs_path_to_string(candidate.path.stem()));
+    const bool hasMaterialMap = materialMapBases.contains(baseKey);
+    const bool hasSidecarMips = sidecarMipBases.contains(baseKey);
+    group.registrations.push_back(
+        register_file_replacement(*parsed, candidate.path, options, preload, hasMaterialMap, hasSidecarMips));
   }
 
   Log.info("Loaded {} texture replacement registrations from {}", group.registrations.size(),
@@ -1889,8 +2014,7 @@ StreamingStats process_streaming() noexcept {
       invalidate = selected != nullptr && selected->id == completion.entry.id &&
                    (cache == s_cacheByKey.end() || cache->second.id != completion.entry.id);
     }
-    if (invalidate) {
-      gx::texture::invalidate_replacement(completion.entry.id);
+    if (invalidate && gx::texture::invalidate_replacement(completion.entry.id)) {
       gx::texture::invalidate_bindings();
     }
   }
@@ -1921,8 +2045,9 @@ StreamingStats process_streaming() noexcept {
     if (!published) {
       return;
     }
-    gx::texture::invalidate_replacement(completion.entry.id);
-    gx::texture::invalidate_bindings();
+    if (gx::texture::invalidate_replacement(completion.entry.id)) {
+      gx::texture::invalidate_bindings();
+    }
     ++stats.publishes;
     stats.publishBytes += bytes;
   };
@@ -1952,21 +2077,33 @@ StreamingStats process_streaming() noexcept {
         it = s_activeUploads.erase(it);
         continue;
       }
-      if (!gfx::write_texture_chunk(*it->handle, it->completion.texture->data, it->cursor, budget)) {
-        break;
+      if (!it->mainDone) {
+        if (!gfx::write_texture_chunk(*it->handle, it->completion.texture->data, it->cursor, budget)) {
+          break;
+        }
+        it->mainDone = true;
+      }
+      if (it->handle->materialMap && it->completion.texture->companion &&
+          !it->completion.texture->companion->data.empty()) {
+        if (budget == 0 ||
+            !gfx::write_texture_chunk(*it->handle->materialMap, it->completion.texture->companion->data,
+                                      it->companionCursor, budget)) {
+          break;
+        }
       }
       publish_handle(it->completion, it->handle, it->bytes);
       it = s_activeUploads.erase(it);
     }
   };
-  uint64_t chunkBudget = kChunkedUploadFrameBudget;
-  pump_active_uploads(chunkBudget);
-  std::vector<LoadCompletion> deferred;
   // Publishing a full replacement creates a GPU texture and uploads it on this (producer) thread.
-  // A byte budget alone still allows a dozen uploads in one frame; bound the time as well so a
-  // section that starts the HD pack streaming cannot spike a single frame by several milliseconds.
+  // Bound both bytes and total wall time (including chunked uploads and CreateTexture) so HD pack
+  // streaming never spikes a single frame by several milliseconds.
   constexpr auto kPublishTimeBudget = std::chrono::microseconds{1000};
   const auto publishStart = std::chrono::steady_clock::now();
+  uint64_t chunkBudget = kChunkedUploadFrameBudget;
+  pump_active_uploads(chunkBudget);
+  uint32_t frameWorkItems = chunkBudget < kChunkedUploadFrameBudget ? 1u : 0u;
+  std::vector<LoadCompletion> deferred;
   for (auto& completion : s_readyPublishes) {
     bool selected = false;
     {
@@ -1982,7 +2119,7 @@ StreamingStats process_streaming() noexcept {
       continue;
     }
 
-    if (stats.publishes != 0 && std::chrono::steady_clock::now() - publishStart >= kPublishTimeBudget) {
+    if (frameWorkItems != 0 && std::chrono::steady_clock::now() - publishStart >= kPublishTimeBudget) {
       deferred.push_back(std::move(completion));
       continue;
     }
@@ -1999,6 +2136,7 @@ StreamingStats process_streaming() noexcept {
       }
       const auto createStart = std::chrono::steady_clock::now();
       auto handle = create_converted_texture_handle(completion.entry, *completion.texture, false);
+      ++frameWorkItems;
       if (std::getenv("SIN_GX_SLOW_LOG") != nullptr) {
         const double ms =
             std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - createStart).count();
@@ -2006,7 +2144,7 @@ StreamingStats process_streaming() noexcept {
           std::fprintf(stderr, "[hd-create-slow] %ux%u mips=%u bytes=%llu took %.1fms\n", completion.texture->width,
                        completion.texture->height, completion.texture->mips, static_cast<unsigned long long>(bytes), ms);
       }
-      s_activeUploads.push_back(ActiveUpload{std::move(completion), std::move(handle), {}, bytes});
+      s_activeUploads.push_back(ActiveUpload{std::move(completion), std::move(handle), {}, {}, bytes, false});
       continue;
     }
     if (!publish_fits_budget(stats.publishes, stats.publishBytes, bytes)) {
@@ -2020,6 +2158,7 @@ StreamingStats process_streaming() noexcept {
     }();
     const auto createStart = std::chrono::steady_clock::now();
     auto handle = create_converted_texture_handle(completion.entry, *completion.texture);
+    ++frameWorkItems;
     if (slowLog) {
       const double ms =
           std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - createStart).count();
@@ -2032,7 +2171,9 @@ StreamingStats process_streaming() noexcept {
     publish_handle(completion, handle, bytes);
   }
   s_readyPublishes = std::move(deferred);
-  pump_active_uploads(chunkBudget);
+  if (chunkBudget != 0 && std::chrono::steady_clock::now() - publishStart < kPublishTimeBudget) {
+    pump_active_uploads(chunkBudget);
+  }
   const size_t backlog = s_readyPublishes.size() + s_activeUploads.size();
   if (s_publishBacklog.exchange(backlog, std::memory_order_relaxed) != backlog) {
     s_jobCv.notify_all();

@@ -15,7 +15,7 @@ void record_emissive_light(const ShaderConfig& config, GXPrimitive prim, const u
 // A translucent decal whose combined colour is (near) black: the game's projected actor shadow.
 bool is_shadow_decal(const ShaderConfig& config, const uint8_t* vertices, uint16_t count) noexcept;
 uint32_t record_previous_clip(const ShaderConfig&, GXPrimitive, const uint8_t*, uint16_t,
-                              const Mat4x4<float>&, HashType material);
+                              const Mat4x4<float>&, HashType material, HashType attrsHash = 0);
 bool native_scene_enabled() noexcept;
 // True when retained-scene capture is both enabled and not currently backed off (see
 // presentation::capture_allowed). All capture/seal sites use this.

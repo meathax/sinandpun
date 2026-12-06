@@ -1112,6 +1112,7 @@ void end_frame_gx(imgui::DrawData imguiDrawData, uint64_t reflexFrame) noexcept 
              gfx::presentation::admit_display_present(std::max(presentAt, gfx::presentation::now_nanos()));
     };
     bool replayUnavailable = false;
+    bool slotPresented = false;
     // Interpolated slots are optional; the guest frame rate is not. A slot is dropped when a newer
     // guest frame is already sealed (or the guest is blocked on this worker), or when its measured
     // cost would push the native frame past its own present time. Without this an expensive slot
@@ -1158,6 +1159,7 @@ void end_frame_gx(imgui::DrawData imguiDrawData, uint64_t reflexFrame) noexcept 
       }
       const uint64_t presentStart = gfx::presentation::now_nanos();
       present(slotEncoder, false, true);
+      slotPresented = true;
       gx::report_present_cost(encodeNanos + (gfx::presentation::now_nanos() - presentStart));
     }
     {
@@ -1178,8 +1180,8 @@ void end_frame_gx(imgui::DrawData imguiDrawData, uint64_t reflexFrame) noexcept 
     if (replay.restoreBeforeNative) replay.restoreBeforeNative();
     // The native frame was encoded with its own jitter before the slots changed the current one.
     webgpu::dlss::restore_native_jitter();
-    if (nativeShown || replayUnavailable) {
-      const uint64_t due = replayUnavailable ? 0 : deadline(1.f);
+    if (nativeShown || replayUnavailable || (!slotPresented && !replay.nativeUncapped)) {
+      const uint64_t due = (replayUnavailable || !nativeShown) ? 0 : deadline(1.f);
       if (!replay.nativeUncapped) gfx::presentation::pace_present(due);
       if (!replay.scenePresentOnly) gx::g_velocityWeight = 1.f;
       present(encoder, !replay.scenePresentOnly, admit(due));

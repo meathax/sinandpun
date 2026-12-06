@@ -453,32 +453,22 @@ void copy_staging_buffer_range(wgpu::CommandEncoder& cmd, const FramePacket& fra
   copied = highWater;
 }
 
-bool needs_staging_copy(const FramePacket& frame, const FrameOp& op) {
-  const auto& highWater = op.highWater;
-  if (highWater.verts > frame.copied.verts || highWater.uniforms > frame.copied.uniforms ||
-      highWater.indices > frame.copied.indices || highWater.storage > frame.copied.storage) {
-    return true;
-  }
+bool needs_texture_upload(const FramePacket& frame, const FrameOp& op) {
   if constexpr (UseTextureBuffer) {
-    return highWater.textureUploadCount > frame.copied.textureUploadCount;
+    return op.highWater.textureUploadCount > frame.copied.textureUploadCount;
   }
   return false;
 }
 
+// Copies only per-op texture uploads in pass order. Linear append-only arenas (verts, uniforms,
+// indices, storage) are uploaded once per frame upfront in encode_staging_buffers() right after
+// the staging buffer is unmapped, eliminating redundant full-frame copies on interpolated slots.
 void copy_staging_to_high_water(wgpu::CommandEncoder& cmd, FramePacket& frame, const FrameOp& op) {
-  if (!needs_staging_copy(frame, op)) {
+  if (!needs_texture_upload(frame, op)) {
     return;
   }
   const webgpu::gpu_prof::Zone zone{cmd, "Staging copies"};
   const auto& highWater = op.highWater;
-  auto& res = resources();
-  copy_staging_buffer_range(cmd, frame, frame.copied.verts, highWater.verts, VertexStagingOffset, res.vertexBuffer);
-  copy_staging_buffer_range(cmd, frame, frame.copied.uniforms, highWater.uniforms, UniformStagingOffset,
-                            res.uniformBuffer);
-  copy_staging_buffer_range(cmd, frame, frame.copied.indices, highWater.indices, IndexStagingOffset, res.indexBuffer);
-  copy_staging_buffer_range(cmd, frame, frame.copied.storage, highWater.storage, StorageStagingOffset,
-                            res.storageBuffer);
-
   if constexpr (UseTextureBuffer) {
     const size_t first = highWater.textureUploadCount - op.textureUploads.size();
     for (size_t i = frame.copied.textureUploadCount; i < highWater.textureUploadCount; ++i) {
@@ -561,22 +551,37 @@ void restore_scene_textures(wgpu::CommandEncoder& cmd, FramePacket& frame, bool 
   if (after && !frame.sceneAfterCaptured) return;
   for (const auto& state : frame.sceneTextures) copy_scene_texture(cmd,after?state.after:state.before,state.texture);
 }
-// Copies everything the frame staged into the device buffers, independent of what the
-// incrementally encoded native frame has copied so far.
+// Uploads all append-only frame buffers (verts, uniforms, indices, storage) once per frame
+// right after the staging buffer is unmapped, serving both interpolated slots and the native frame.
+void encode_staging_buffers(wgpu::CommandEncoder& cmd, const FramePacket& frame) {
+  const uint32_t verts = static_cast<uint32_t>(frame.verts.size());
+  const uint32_t uniforms = static_cast<uint32_t>(frame.uniforms.size());
+  const uint32_t indices = static_cast<uint32_t>(frame.indices.size());
+  const uint32_t storage = static_cast<uint32_t>(frame.storage.size());
+  if (verts == 0 && uniforms == 0 && indices == 0 && storage == 0) {
+    return;
+  }
+  const webgpu::gpu_prof::Zone zone{cmd, "Staging copies"};
+  auto& res = resources();
+  uint32_t c0 = 0, c1 = 0, c2 = 0, c3 = 0;
+  copy_staging_buffer_range(cmd, frame, c0, verts, VertexStagingOffset, res.vertexBuffer);
+  copy_staging_buffer_range(cmd, frame, c1, uniforms, UniformStagingOffset, res.uniformBuffer);
+  copy_staging_buffer_range(cmd, frame, c2, indices, IndexStagingOffset, res.indexBuffer);
+  copy_staging_buffer_range(cmd, frame, c3, storage, StorageStagingOffset, res.storageBuffer);
+}
+
+// Copies all staged texture uploads for replay slots (verts/uniforms/indices/storage are already
+// uploaded once upfront by encode_staging_buffers).
 void encode_full_staging_copy(wgpu::CommandEncoder& cmd, FramePacket& frame) {
-  if (frame.ops.empty()) {
+  if (frame.ops.empty() || frame.textureUploads.empty()) {
     return;
   }
   FrameOp op{};
   op.highWater = {
-      .verts = static_cast<uint32_t>(frame.verts.size()),
-      .uniforms = static_cast<uint32_t>(frame.uniforms.size()),
-      .indices = static_cast<uint32_t>(frame.indices.size()),
-      .storage = static_cast<uint32_t>(frame.storage.size()),
       .textureUpload = static_cast<uint32_t>(frame.textureUpload.size()),
       .textureUploadCount = frame.textureUploads.size(),
   };
-  op.textureUploads.clear();
+  op.textureUploads.reserve(frame.textureUploads.size());
   for (const auto& upload : frame.textureUploads) {
     op.textureUploads.push_back(&upload);
   }

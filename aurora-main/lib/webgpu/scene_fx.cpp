@@ -84,24 +84,27 @@ fn tri_hit(o: vec3f, d: vec3f, t: Tri) -> f32 {
     let p = cross(d,ac);
     let det = dot(ab,p);
     if (abs(det)<1e-9) { return -1.0; }
+    let inv_det = 1.0/det;
     let fa = o-t.a;
-    let uu = dot(fa,p)/det;
+    let uu = dot(fa,p)*inv_det;
+    if (uu<0.0 || uu>1.0) { return -1.0; }
     let q = cross(fa,ab);
-    let vv = dot(d,q)/det;
-    if (min(uu,vv)<0.0 || uu+vv>1.0) { return -1.0; }
-    return dot(ac,q)/det;
+    let vv = dot(d,q)*inv_det;
+    if (vv<0.0 || uu+vv>1.0) { return -1.0; }
+    return dot(ac,q)*inv_det;
 }
 // Closest hit distance along d (unit) within reach, or reach when nothing is hit.
 // skip_objects ignores actor/prop triangles (negative red), leaving only scenery.
 fn trace(o: vec3f, d: vec3f, reach: f32, any_hit: bool, skip_objects: bool) -> f32 {
     let inv = 1.0/select(d,vec3f(1e-7),abs(d)<vec3f(1e-7));
+    let neg_o_inv = -o*inv;
     var best = reach;
     var id = 0u;
     let end = bvh[0].escape;
     for (var visited=0u; id<end && visited<160u; visited++) {
         let n = bvh[id];
-        let lo = (n.low-o)*inv;
-        let hi = (n.high-o)*inv;
+        let lo = n.low*inv + neg_o_inv;
+        let hi = n.high*inv + neg_o_inv;
         let a = min(lo,hi);
         let b = max(lo,hi);
         if (max(0.0,max(a.x,max(a.y,a.z))) > min(best,min(b.x,min(b.y,b.z)))) {
@@ -124,12 +127,13 @@ fn trace(o: vec3f, d: vec3f, reach: f32, any_hit: bool, skip_objects: bool) -> f
 // Any-hit ray: objects (actors, props; negative red) hit at any distance, scenery only within `contact`.
 fn trace_shadow(o: vec3f, d: vec3f, reach: f32, contact: f32) -> bool {
     let inv = 1.0/select(d,vec3f(1e-7),abs(d)<vec3f(1e-7));
+    let neg_o_inv = -o*inv;
     var id = 0u;
     let end = bvh[0].escape;
     for (var visited=0u; id<end && visited<160u; visited++) {
         let n = bvh[id];
-        let lo = (n.low-o)*inv;
-        let hi = (n.high-o)*inv;
+        let lo = n.low*inv + neg_o_inv;
+        let hi = n.high*inv + neg_o_inv;
         let a = min(lo,hi);
         let b = max(lo,hi);
         if (max(0.0,max(a.x,max(a.y,a.z))) > min(reach,min(b.x,min(b.y,b.z)))) {
@@ -225,28 +229,34 @@ fn depth_normal(p: vec2i, c: vec3f) -> vec3f {
     return vec4f(1.0, ambient, 0.0, 1.0);
 }
 
-// Depth-aware 7x7 tent (= 4x4 box convolved with itself) of the half-resolution trace: it nulls the
-// 4x4 interleaved sample pattern exactly.
-@fragment fn fs_filter(@builtin(position) pos: vec4f) -> @location(0) vec4f {
-    let hp = vec2i(pos.xy);
+// Separable depth-aware 7-tap tent (H + V = 4x4 box convolved with itself, 14 taps vs 49):
+// nulls the 4x4 interleaved sample pattern while cutting texture bandwidth 3.5x.
+fn filter_axis(hp: vec2i, step: vec2i) -> vec4f {
     let hdim = vec2i(textureDimensions(aux));
     let dim = full_dim();
     let centre = textureLoad(aux,hp,0);
     if (centre.a <= 0.0) { return centre; }
     let z = eye_depth_raw(textureLoad(depth,min(hp*2,dim-1),0).r);
+    let inv_z = 1.0/max(z,1e-4);
     var sum = vec3f(0);
     var total = 0.0;
-    for (var y=-3; y<=3; y++) { for (var x=-3; x<=3; x++) {
-        let q = clamp(hp+vec2i(x,y), vec2i(0), hdim-1);
+    for (var k=-3; k<=3; k++) {
+        let q = clamp(hp+step*k, vec2i(0), hdim-1);
         let tap = textureLoad(aux,q,0);
         if (tap.a <= 0.0) { continue; }
         let zq = eye_depth_raw(textureLoad(depth,min(q*2,dim-1),0).r);
-        let e = abs(zq-z)/max(z,1e-4);
-        let w = f32((4-abs(x))*(4-abs(y))) / (1.0+2500.0*e*e);
+        let e = (zq-z)*inv_z;
+        let w = f32(4-abs(k)) / (1.0+2500.0*e*e);
         sum += w*tap.rgb;
         total += w;
-    }}
+    }
     return vec4f(sum/max(total,1e-5), 1.0);
+}
+@fragment fn fs_filter_h(@builtin(position) pos: vec4f) -> @location(0) vec4f {
+    return filter_axis(vec2i(pos.xy), vec2i(1,0));
+}
+@fragment fn fs_filter_v(@builtin(position) pos: vec4f) -> @location(0) vec4f {
+    return filter_axis(vec2i(pos.xy), vec2i(0,1));
 }
 
 fn slice_of(z: f32) -> f32 {
@@ -348,12 +358,17 @@ fn phase_hg(c: f32, g: f32) -> f32 {
     let view = normalize(p);
     let height = dot(p, u.up.xyz);
     let density = u.fog_params.z * exp(-max(height,0.0)*u.fog_params.w);
+    if (density < 1e-7) {
+        textureStore(dst, id, vec4f(0.0));
+        return;
+    }
     // Ambient in-scatter equals the authored fog colour, so haze converges to the game's own fog instead
     // of darkening; sun shafts and glow halos are added on top.
     // Only where the game authored fog (center.z): an unfogged scene gets shafts and halos, not invented haze.
     var light = u.fog_color.rgb * 0.4 * u.center.z;
     if (u.sun_color.x+u.sun_color.y+u.sun_color.z > 0.0) {
-        let l = normalize(u.sun_dir.xyz);
+        // sun_dir is already normalized on CPU.
+        let l = u.sun_dir.xyz;
         let reach = clamp(z*6.0, 300.0, 8000.0);
         let visible = select(1.0, 0.0, trace(p, l, reach, true, false) < reach);
         light += u.sun_color.rgb * visible * phase_hg(dot(-view,l), 0.6) * 2.2;
@@ -401,16 +416,31 @@ struct Target {
   uint32_t width = 0, height = 0, depth = 1;
 };
 
+struct RenderGroupEntry {
+  WGPUBuffer uniform = nullptr;
+  WGPUTextureView scene = nullptr, depth = nullptr, aux = nullptr, volume = nullptr;
+  wgpu::BindGroup group;
+};
+struct ComputeGroupEntry {
+  WGPUBuffer uniform = nullptr;
+  WGPUTextureView src = nullptr, dst = nullptr;
+  wgpu::BindGroup group;
+};
+
 struct State {
   bool built = false, failed = false;
   wgpu::BindGroupLayout renderLayout, computeLayout;
-  wgpu::RenderPipeline trace, filter, composite;
+  wgpu::RenderPipeline trace, filterH, filterV, composite;
   wgpu::ComputePipeline inject, integrate;
   wgpu::Buffer uniform, replayUniform;
   wgpu::Sampler linear;
-  Target traced, filtered, injected, volume, dummyVolume;
+  Target traced, filterTemp, filtered, injected, volume, dummyVolume;
   TextureWithSampler output;
   wgpu::Buffer nodes, triangles;
+  std::array<RenderGroupEntry, 8> renderGroupCache{};
+  uint32_t renderGroupNext = 0;
+  std::array<ComputeGroupEntry, 4> computeGroupCache{};
+  uint32_t computeGroupNext = 0;
   Uniforms last{};
   bool haveLast = false;
   struct Dump { wgpu::Buffer buffer; uint32_t pitch, w, h; std::string path; };
@@ -480,7 +510,8 @@ bool build() {
     return g_device.CreateRenderPipeline(&desc);
   };
   g.trace = make("fs_trace", wgpu::TextureFormat::RGBA8Unorm, "Scene FX trace");
-  g.filter = make("fs_filter", wgpu::TextureFormat::RGBA8Unorm, "Scene FX filter");
+  g.filterH = make("fs_filter_h", wgpu::TextureFormat::RGBA8Unorm, "Scene FX filter H");
+  g.filterV = make("fs_filter_v", wgpu::TextureFormat::RGBA8Unorm, "Scene FX filter V");
   g.composite = make("fs_composite", g_graphicsConfig.surfaceConfiguration.format, "Scene FX composite");
   const wgpu::PipelineLayoutDescriptor cl{.bindGroupLayoutCount = 1, .bindGroupLayouts = &g.computeLayout};
   const auto computePipelineLayout = g_device.CreatePipelineLayout(&cl);
@@ -508,7 +539,7 @@ bool build() {
   g.triangles = g_device.CreateBuffer(&tb);
   g.dummyVolume = make_target(1, 1, 2, wgpu::TextureFormat::RGBA16Float,
                               wgpu::TextureUsage::TextureBinding | wgpu::TextureUsage::StorageBinding, "Scene FX empty volume");
-  g.failed = !g.trace || !g.filter || !g.composite || !g.inject || !g.integrate;
+  g.failed = !g.trace || !g.filterH || !g.filterV || !g.composite || !g.inject || !g.integrate;
   g.built = !g.failed;
   if (g.failed) {
     s_unavailable.store(true, std::memory_order_relaxed);
@@ -519,7 +550,11 @@ bool build() {
 
 void ensure(Target& t, uint32_t w, uint32_t h, uint32_t d, wgpu::TextureFormat format, wgpu::TextureUsage usage,
             const char* label) {
-  if (!t.texture || t.width != w || t.height != h || t.depth != d) t = make_target(w, h, d, format, usage, label);
+  if (!t.texture || t.width != w || t.height != h || t.depth != d) {
+    t = make_target(w, h, d, format, usage, label);
+    g.renderGroupCache = {};
+    g.computeGroupCache = {};
+  }
 }
 
 void fullscreen(const wgpu::CommandEncoder& encoder, const wgpu::RenderPipeline& pipeline, const wgpu::TextureView& out,
@@ -648,6 +683,7 @@ const TextureWithSampler& apply(const wgpu::CommandEncoder& encoder, const Textu
 
   using U = wgpu::TextureUsage;
   ensure(g.traced, hw, hh, 1, wgpu::TextureFormat::RGBA8Unorm, U::RenderAttachment | U::TextureBinding, "Scene FX trace");
+  ensure(g.filterTemp, hw, hh, 1, wgpu::TextureFormat::RGBA8Unorm, U::RenderAttachment | U::TextureBinding, "Scene FX filter H");
   ensure(g.filtered, hw, hh, 1, wgpu::TextureFormat::RGBA8Unorm, U::RenderAttachment | U::TextureBinding, "Scene FX filtered");
   const uint32_t fx = uint32_t(un.froxels[0]), fy = uint32_t(un.froxels[1]);
   if (volumetric) {
@@ -662,7 +698,13 @@ const TextureWithSampler& apply(const wgpu::CommandEncoder& encoder, const Textu
     g.output.sampler = lit.sampler;
   }
 
-  const auto renderGroup = [&](const wgpu::TextureView& aux, const wgpu::TextureView& volume) {
+  const auto renderGroup = [&](const wgpu::TextureView& aux, const wgpu::TextureView& volume) -> const wgpu::BindGroup& {
+    for (auto& e : g.renderGroupCache) {
+      if (e.group && e.uniform == uniform.Get() && e.scene == lit.view.Get() && e.depth == depth.Get() &&
+          e.aux == aux.Get() && e.volume == volume.Get()) {
+        return e.group;
+      }
+    }
     const std::array entries{
         wgpu::BindGroupEntry{.binding = 0, .buffer = uniform, .size = sizeof(Uniforms)},
         wgpu::BindGroupEntry{.binding = 1, .sampler = g.linear},
@@ -674,9 +716,16 @@ const TextureWithSampler& apply(const wgpu::CommandEncoder& encoder, const Textu
         wgpu::BindGroupEntry{.binding = 7, .textureView = volume},
     };
     const wgpu::BindGroupDescriptor desc{.layout = g.renderLayout, .entryCount = entries.size(), .entries = entries.data()};
-    return g_device.CreateBindGroup(&desc);
+    auto& slot = g.renderGroupCache[g.renderGroupNext++ % g.renderGroupCache.size()];
+    slot = {uniform.Get(), lit.view.Get(), depth.Get(), aux.Get(), volume.Get(), g_device.CreateBindGroup(&desc)};
+    return slot.group;
   };
-  const auto computeGroup = [&](const wgpu::TextureView& src, const wgpu::TextureView& dst) {
+  const auto computeGroup = [&](const wgpu::TextureView& src, const wgpu::TextureView& dst) -> const wgpu::BindGroup& {
+    for (auto& e : g.computeGroupCache) {
+      if (e.group && e.uniform == uniform.Get() && e.src == src.Get() && e.dst == dst.Get()) {
+        return e.group;
+      }
+    }
     const std::array entries{
         wgpu::BindGroupEntry{.binding = 0, .buffer = uniform, .size = sizeof(Uniforms)},
         wgpu::BindGroupEntry{.binding = 5, .buffer = nodeBuffer},
@@ -685,14 +734,17 @@ const TextureWithSampler& apply(const wgpu::CommandEncoder& encoder, const Textu
         wgpu::BindGroupEntry{.binding = 10, .textureView = dst},
     };
     const wgpu::BindGroupDescriptor desc{.layout = g.computeLayout, .entryCount = entries.size(), .entries = entries.data()};
-    return g_device.CreateBindGroup(&desc);
+    auto& slot = g.computeGroupCache[g.computeGroupNext++ % g.computeGroupCache.size()];
+    slot = {uniform.Get(), src.Get(), dst.Get(), g_device.CreateBindGroup(&desc)};
+    return slot.group;
   };
   const auto& volumeView = volumetric && g.volume.view ? g.volume.view : g.dummyVolume.view;
 
   if (!replay) {
     if (ao) {
       fullscreen(encoder, g.trace, g.traced.view, renderGroup(g.filtered.view, volumeView), "Scene FX trace");
-      fullscreen(encoder, g.filter, g.filtered.view, renderGroup(g.traced.view, volumeView), "Scene FX filter");
+      fullscreen(encoder, g.filterH, g.filterTemp.view, renderGroup(g.traced.view, volumeView), "Scene FX filter");
+      fullscreen(encoder, g.filterV, g.filtered.view, renderGroup(g.filterTemp.view, volumeView), "Scene FX filter");
     }
     if (volumetric) {
       const wgpu::ComputePassDescriptor cd{.label = "Scene FX volume",

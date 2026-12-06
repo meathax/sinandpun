@@ -52,6 +52,7 @@ void start(const wgpu::Device& device, const wgpu::AdapterInfo& adapterInfo, wgp
 Status status();
 // Cheap (one atomic load); true once start() finished and DLSS can run.
 bool ready() noexcept;
+bool probing() noexcept;
 bool fsr_ready() noexcept;
 // Releases Streamline and the second device. Call before the Dawn device is destroyed.
 void shutdown() noexcept;

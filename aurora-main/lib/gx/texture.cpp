@@ -716,14 +716,15 @@ uint64_t current_bind_generation() noexcept {
   return s_bindGeneration;
 }
 
-void invalidate_replacement(uint64_t replacementId) noexcept {
+bool invalidate_replacement(uint64_t replacementId) noexcept {
   const auto users = s_replacementUsers.find(replacementId);
   if (users == s_replacementUsers.end()) {
-    return;
+    return false;
   }
 
   auto texObjIds = std::move(users->second);
   s_replacementUsers.erase(users);
+  bool invalidatedAny = false;
   for (const u32 texObjId : texObjIds) {
     const auto it = s_textureObjectCaches.find(texObjId);
     if (it == s_textureObjectCaches.end()) {
@@ -732,7 +733,9 @@ void invalidate_replacement(uint64_t replacementId) noexcept {
     const CachedTextureEntry entry = it->second;
     s_textureObjectCaches.erase(it);
     clear_texture_dependency(texObjId, entry.tlutObjId, 0);
+    invalidatedAny = true;
   }
+  return invalidatedAny;
 }
 
 gfx::TextureHandle resolve_static_texture(const GXTexObj_& obj) {

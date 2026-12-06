@@ -11,7 +11,10 @@
 #include "../rmlui/pipeline.hpp"
 #endif
 #include "../sqlite_utils.hpp"
+#include "../thread.hpp"
+#include "../webgpu/dlss.hpp"
 #include "../webgpu/gpu.hpp"
+#include "../webgpu/upscale.hpp"
 
 #include <algorithm>
 #include <array>
@@ -53,6 +56,7 @@ using NewPipelineCallback = std::function<CompiledPipeline()>;
 struct PendingPipeline {
   PipelineRef hash;
   HashType cacheKey;
+  uint64_t layoutKey = 0;
   NewPipelineCallback create;
 };
 
@@ -104,6 +108,9 @@ static std::optional<uint64_t> g_pipelineLayoutKey;
 static std::deque<PendingPipeline> g_pipelineQueue;
 static std::deque<PendingPipeline> g_backgroundPipelineQueue;
 static absl::flat_hash_set<PipelineRef> g_pendingPipelines;
+// While DLSS is probing on startup, defer draining speculative background warmup so we do
+// not compile hundreds of non-velocity pipelines right before velocity capture flips on.
+static bool g_deferBackgroundWarmup = false;
 static std::atomic_bool g_gpuCachePrunePending = false;
 // Set once the startup queue drained (every seeded pipeline touched its Dawn blob). The prune itself
 // runs at shutdown: at drain time it held the blob-cache mutex (DELETE + VACUUM + WAL truncate) just as
@@ -513,7 +520,8 @@ static void store_pipeline_locked(PipelineRef hash, HashType cacheKey, CompiledP
   }
 }
 
-static PipelineRef find_pipeline_impl(PipelineRef runtimeKey, HashType cacheKey, NewPipelineCallback&& cb,
+static PipelineRef find_pipeline_impl(PipelineRef runtimeKey, HashType cacheKey, uint64_t layoutKey,
+                                      NewPipelineCallback&& cb,
                                       PipelinePriority priority = PipelinePriority::Normal) {
   ZoneScoped;
 
@@ -560,6 +568,7 @@ static PipelineRef find_pipeline_impl(PipelineRef runtimeKey, HashType cacheKey,
       PendingPipeline pending{
           .hash = runtimeKey,
           .cacheKey = cacheKey,
+          .layoutKey = layoutKey,
           .create = std::move(cb),
       };
       switch (priority) {
@@ -575,7 +584,7 @@ static PipelineRef find_pipeline_impl(PipelineRef runtimeKey, HashType cacheKey,
       }
       g_pendingPipelines.insert(runtimeKey);
       ++queuedPipelines;
-      notifyWorker = true;
+      notifyWorker = priority != PipelinePriority::Background || !g_deferBackgroundWarmup;
     }
   }
 
@@ -597,7 +606,7 @@ static PipelineRef resolve_pipeline(ShaderType type, const gx::PipelineConfig& c
   const auto cacheKey = xxh3_hash(config, static_cast<HashType>(type));
   const auto runtimeKey = xxh3_hash(layout.key, cacheKey);
   return find_pipeline_impl(
-      runtimeKey, cacheKey, [config, layout] { return create_pipeline(config, layout); }, priority);
+      runtimeKey, cacheKey, layout.key, [config, layout] { return create_pipeline(config, layout); }, priority);
 }
 
 static PipelineRef resolve_pipeline(ShaderType type, const clear::PipelineConfig& config,
@@ -605,7 +614,7 @@ static PipelineRef resolve_pipeline(ShaderType type, const clear::PipelineConfig
   const auto cacheKey = xxh3_hash(config, static_cast<HashType>(type));
   const auto runtimeKey = xxh3_hash(layout.key, cacheKey);
   return find_pipeline_impl(
-      runtimeKey, cacheKey, [config, layout] { return CompiledPipeline{.main = create_pipeline(config, layout)}; },
+      runtimeKey, cacheKey, layout.key, [config, layout] { return CompiledPipeline{.main = create_pipeline(config, layout)}; },
       priority);
 }
 
@@ -614,7 +623,7 @@ static PipelineRef resolve_pipeline(ShaderType type, const rmlui::PipelineConfig
                                     PipelinePriority priority) {
   const auto cacheKey = xxh3_hash(config, static_cast<HashType>(type));
   return find_pipeline_impl(
-      cacheKey, cacheKey, [config] { return CompiledPipeline{.main = rmlui::create_pipeline(config)}; }, priority);
+      cacheKey, cacheKey, 0, [config] { return CompiledPipeline{.main = rmlui::create_pipeline(config)}; }, priority);
 }
 #endif
 
@@ -1026,7 +1035,16 @@ static void pipeline_cache_writer() {
   }
 }
 
+static bool should_defer_background_warmup() noexcept {
+  return webgpu::upscale::settings().mode == AURORA_UPSCALER_DLSS && webgpu::dlss::probing();
+}
+
 static void pipeline_worker() {
+  if (g_hasPipelineThread) {
+    // Keep Normal priority: Low priority while holding Dawn's global D3D12 device mutex causes
+    // priority-inversion stalls on CreateTexture and render pass encoding.
+    thread::set_current({.name = "Pipeline compiler", .priority = thread::Priority::Normal});
+  }
 #ifdef TRACY_ENABLE
   tracy::SetThreadName("Pipeline compilation thread");
 #endif
@@ -1038,9 +1056,10 @@ static void pipeline_worker() {
       if (g_hasPipelineThread) {
         // Another worker may have consumed the remaining jobs since our last iteration.
         g_pipelineQueueCv.wait(lock, [] {
-          return !g_pipelineQueue.empty() || !g_backgroundPipelineQueue.empty() || g_pipelineThreadEnd;
+          return !g_pipelineQueue.empty() || (!g_deferBackgroundWarmup && !g_backgroundPipelineQueue.empty()) ||
+                 g_pipelineThreadEnd;
         });
-      } else if (g_pipelineQueue.empty() && g_backgroundPipelineQueue.empty()) {
+      } else if (g_pipelineQueue.empty() && (g_deferBackgroundWarmup || g_backgroundPipelineQueue.empty())) {
         return;
       }
       if (g_pipelineThreadEnd) {
@@ -1177,30 +1196,49 @@ PipelineRef find_pipeline(const rmlui::PipelineConfig& config) {
 void rebuild_pipeline_cache() {
   ZoneScoped;
   const auto scene = scene_render_target_layout();
-  auto offscreen = scene;
-  offscreen.colorAttachmentCount = 1;
-  offscreen.sampleCount = 1;
-  detail::finalize_render_target_layout(offscreen);
   g_pipelineLayoutKey = scene.key;
+  const bool defer = should_defer_background_warmup();
 
   std::vector<KnownPipeline> known;
+  uint32_t purged = 0;
   {
     std::lock_guard lock{g_pipelineMutex};
+    g_deferBackgroundWarmup = defer;
+    // Drop queued background warmups for obsolete render target layouts (e.g. pre-DLSS
+    // non-velocity pipelines once DLSS velocity capture activates).
+    if (!g_backgroundPipelineQueue.empty()) {
+      std::deque<PendingPipeline> kept;
+      for (auto& pending : g_backgroundPipelineQueue) {
+        if (pending.layoutKey == 0 || pending.layoutKey == scene.key) {
+          kept.emplace_back(std::move(pending));
+        } else {
+          g_pendingPipelines.erase(pending.hash);
+          ++purged;
+        }
+      }
+      g_backgroundPipelineQueue.swap(kept);
+    }
     known.reserve(g_knownPipelines.size());
     for (const auto& pipeline : g_knownPipelines | std::views::values) {
       known.push_back(pipeline);
     }
   }
+  if (purged > 0) {
+    for (uint32_t i = 0; i < purged; ++i) {
+      --queuedPipelines;
+    }
+  }
   std::ranges::sort(known, {}, &KnownPipeline::firstFrameUsed);
+  // Prewarm only the active scene layout; offscreen passes (if any) compile on demand.
   for (const auto& pipeline : known) {
     std::visit(
         [&](const auto& config) {
           resolve_pipeline(pipeline.type, config, scene, PipelinePriority::Background);
-          if (offscreen.key != scene.key) {
-            resolve_pipeline(pipeline.type, config, offscreen, PipelinePriority::Background);
-          }
         },
         pipeline.config);
+  }
+  if (!defer) {
+    g_pipelineQueueCv.notify_all();
   }
 }
 
@@ -1210,13 +1248,15 @@ void initialize_pipeline_cache() {
   g_pipelineCacheWriterStop = false;
   g_pipelineThreadEnd = false;
   g_gpuCachePrunePending = false;
+  g_deferBackgroundWarmup = should_defer_background_warmup();
 
   if (webgpu::g_backendType == wgpu::BackendType::WebGPU) {
     g_hasPipelineThread = false;
   } else {
     g_hasPipelineThread = true;
-    // 8 workers drain the 1500-pipeline startup queue ~25% faster than 4 (driver-bound beyond that).
-    unsigned int maxWorkers = 8;
+    // Low-priority workers capped at 4 avoid saturating Dawn's device mutex (which stalls
+    // HD texture CreateTexture calls) and halve peak DXC memory while draining warmup fast.
+    unsigned int maxWorkers = 4;
     if (const char* v = std::getenv("SIN_PIPE_THREADS"); v != nullptr && *v != '\0') {
       maxWorkers = std::clamp(static_cast<unsigned int>(std::atoi(v)), 1u, 32u);
     }
@@ -1272,6 +1312,7 @@ void shutdown_pipeline_cache() {
   g_pipelineQueue.clear();
   g_backgroundPipelineQueue.clear();
   g_pendingPipelines.clear();
+  g_deferBackgroundWarmup = false;
   g_pipelineCacheGeneration.fetch_add(1, std::memory_order_acq_rel);
 
   queuedPipelines = 0;
@@ -1284,6 +1325,12 @@ void begin_pipeline_frame() {
   }
   if (g_pipelineLayoutKey != scene_render_target_layout().key) {
     rebuild_pipeline_cache();
+  } else if (g_deferBackgroundWarmup && !should_defer_background_warmup()) {
+    {
+      std::lock_guard lock{g_pipelineMutex};
+      g_deferBackgroundWarmup = false;
+    }
+    g_pipelineQueueCv.notify_all();
   }
 }
 
