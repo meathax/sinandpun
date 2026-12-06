@@ -30,6 +30,7 @@ A native PC port of Treasure's Wii rail shooter: run the original campaign with 
 - **HD world and character textures** - 292 remastered environment, object and character textures (up to 4× the original resolution) ship with the game. Toggle them in **Options → Graphics → HD world and character textures** (on by default). See [HD world textures](#hd-world-textures).
 - **Flexible frame pacing** - Choose original 60 Hz, match-display, or interpolated presentation. Variable refresh rate is available on compatible displays.
 - **In-game settings** - Open the game's **Options** from the title or pause menu. Display changes offer a Keep/Revert prompt.
+- **Built-in cheats menu** - Toggle player and score cheats (matching the Wii Gecko cheat set) in **Options → Cheats**. See [Cheats](#cheats).
 
 ## Enhancements
 
@@ -83,6 +84,21 @@ Both characters draw from **one health bar with 50% more base HP**. Standard cha
 1. From the title or pause menu, open **Options → Local Co-op** and set **Co-op mode** to **Enhanced**.
 2. Choose **Player 2 input**. For two gamepads, select **Gamepad** and assign one controller to each player. For a mixed setup, select **Keyboard & Mouse** to give it to Player 2, or select **Gamepad** to leave keyboard and mouse with Player 1. Selecting the other player's controller swaps the assignments.
 3. Restart the game after changing the mode or Player 2 input source.
+
+## Cheats
+
+Open **Options → Cheats** from the title or pause menu to toggle built-in cheats (based on the Wii `R2VE01` Gecko code set). Changes take effect immediately, are saved under `[cheats]` in `UserData/Config.toml`, and are off by default.
+
+**Player**
+
+- **Infinite health** - Refills your health to full every frame.
+- **Invincible** - Incoming hits never lower player health (covers every damage path and applies only to the players).
+- **Quick charge + quick launch** - Charge shots stay full and recharge instantly.
+- **Speed up** - Increases player movement speed.
+
+**Score**
+
+- **Destroyed count per kill** - Choose **Off**, **+10**, **+100**, or **+1000** to add that amount to the Destroyed counter for each enemy defeated.
 
 ## Controls
 
