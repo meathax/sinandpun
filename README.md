@@ -163,3 +163,11 @@ The runtime and translator originated from [WiiCompiled](https://github.com/patc
 AI-assisted coding tools were used during development. The project uses automated tests, guest traces, and gameplay captures to check behavior.
 
 Project source is licensed under the [GNU General Public License, version 3](LICENSE). Third-party components retain their own licenses. This is an unofficial fan project and is unaffiliated with Nintendo or Treasure.
+
+## My other PC Recompilation projects
+
+- **Smash T.V. Enhanced PC Recompilation** — https://github.com/meathax/smashport
+- **Sin & Punishment: Star Successor PC Recompiled** — https://github.com/meathax/sinandpun
+- **In the Hunt Enhanced PC Recompilation** — https://github.com/meathax/inthehunt
+- **Gauntlet: Dark Legacy - Enhanced, Native PC Recompilation** — https://github.com/meathax/gauntletdarkleg
+
