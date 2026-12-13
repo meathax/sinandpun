@@ -395,6 +395,13 @@ int main() {
                          "portable migration did not fall back to pre-1.0.10 WiiCompiled saves")) return 1;
         }
 
+        RuntimeConfigFile::SetApplicationDataDirectory(base / "subtitles");
+        for (bool enabled : {false, true}) {
+            if (!Require(RuntimeConfigFile::SetSubtitles(enabled) &&
+                             RuntimeConfigFile::LoadConfigFile().subtitles == enabled,
+                         "subtitle setting did not round-trip")) return 1;
+        }
+        RuntimeConfigFile::ApplicationDataDirectoryOverride().reset();
         fs::remove_all(base, ec);
     }
     {

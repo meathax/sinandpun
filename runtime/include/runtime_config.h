@@ -106,6 +106,7 @@ struct RuntimeUserConfig {
     std::optional<float> audioUiVolume;
     std::optional<float> audioVoicesVolume;
     std::optional<bool> audioMuted;
+    std::optional<bool> subtitles;
     std::optional<bool> audioMixWorker;
     std::optional<int32_t> audioVoiceLanguage;
     std::optional<bool> attenuateMusicWhenMediaPlays;
@@ -932,6 +933,7 @@ inline void EnsureConfigFile() {
               "[audio]\n"
               "volume = 1.0\n"
               "muted = false\n"
+              "subtitles = true\n"
               "voice_language = \"english\"\n"
               "# Runs the AX/DSP voice mix on its own thread, joined before the\n"
               "# guest can observe it. Set to false to mix inline on the guest\n"
@@ -1226,6 +1228,7 @@ inline RuntimeUserConfig ParseConfigDocument(const toml::value& document) {
     config.audioUiVolume = readVolume("ui_volume");
     config.audioVoicesVolume = readVolume("voices_volume");
     config.audioMuted = FindConfigValue<bool>(document, "audio", "muted");
+    config.subtitles = FindConfigValue<bool>(document, "audio", "subtitles");
     config.audioMixWorker = FindConfigValue<bool>(document, "audio", "mix_worker");
     if (const auto lang = FindConfigValue<std::string>(document, "audio", "voice_language")) {
         std::string lower = *lang;
@@ -1718,6 +1721,11 @@ inline bool SetVoicesVolume(float value) {
     return WriteSetting("audio", "voices_volume", formatted.str());
 }
 
+inline bool SetSubtitles(bool value) {
+    Mutable().subtitles = value;
+    return WriteSetting("audio", "subtitles", value ? "true" : "false");
+}
+
 inline bool SetAudioMuted(bool value) {
     Mutable().audioMuted = value;
     return WriteSetting("audio", "muted", value ? "true" : "false");
@@ -1836,6 +1844,10 @@ inline float UiVolume(float fallback = 1.0f) {
 
 inline float VoicesVolume(float fallback = 1.0f) {
     return std::clamp(Get().audioVoicesVolume.value_or(fallback), 0.0f, 1.0f);
+}
+
+inline bool SubtitlesEnabled() {
+    return Get().subtitles.value_or(true);
 }
 
 inline bool AudioMuted(bool fallback = false) {

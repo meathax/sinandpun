@@ -102,6 +102,7 @@ bool g_audioMuted = RuntimeConfigFile::AudioMuted(false);
 int32_t g_muteHotkey = RuntimeConfigFile::MuteHotkey(SDL_SCANCODE_BACKSLASH);
 bool g_audioMixWorker = RuntimeConfigFile::AudioMixWorkerEnabled(true);
 int g_voiceLanguage = RuntimeConfigFile::VoiceLanguage(1);
+std::atomic_bool g_subtitles{RuntimeConfigFile::SubtitlesEnabled()};
 // Presentation rate choices. The game itself always runs at 60 Hz; these only change how many frames
 // are shown per game frame (see aurora_set_frame_rate).
 struct FrameRateItem {
@@ -1214,6 +1215,7 @@ void ResetAudioPage() {
     g_audioMuted = false;
     g_audioMixWorker = true;
     g_voiceLanguage = 1;
+    g_subtitles.store(true, std::memory_order_relaxed);
     g_muteHotkey = SDL_SCANCODE_BACKSLASH;
     AudioBackend::Instance().SetMasterVolume(1.0f);
     AudioBackend::Instance().SetMuted(false);
@@ -1223,6 +1225,7 @@ void ResetAudioPage() {
     RuntimeConfigFile::SetAudioMuted(false);
     RuntimeConfigFile::SetAudioMixWorker(true);
     RuntimeConfigFile::SetVoiceLanguage(1);
+    RuntimeConfigFile::SetSubtitles(true);
     RuntimeConfigFile::SetMuteHotkey(g_muteHotkey);
 }
 
@@ -1818,6 +1821,11 @@ void BuildAudioPage(ListView& v) {
                  "Select a language for in-game voice. Stage voices switch the next time a stage loads.") & kChanged) {
         SinAudio_SyncVoiceLanguage(static_cast<uint8_t>(g_voiceLanguage));
         RuntimeConfigFile::SetVoiceLanguage(g_voiceLanguage);
+    }
+    bool subtitles = SubtitlesEnabled();
+    if (v.Toggle("Subtitles", &subtitles, true, "Show subtitles for spoken dialogue.") & kChanged) {
+        g_subtitles.store(subtitles, std::memory_order_relaxed);
+        RuntimeConfigFile::SetSubtitles(subtitles);
     }
     v.Section("Advanced");
     if (v.Toggle("Mix audio on a worker thread", &g_audioMixWorker, true,
@@ -2566,6 +2574,7 @@ void PollGamepadMenuChord() {
 } // namespace
 
 bool SceneGlowEnabled() noexcept { return g_sceneGlow.load(std::memory_order_relaxed); }
+bool SubtitlesEnabled() noexcept { return g_subtitles.load(std::memory_order_relaxed); }
 
 void InitializeRuntimeSettings() noexcept {
     AimInput::Install();

@@ -652,6 +652,15 @@ public static partial class TranslatedBuildShardEmitter
                 {
                     functionSource = StarSuccessorCoop.Lower(function.Address, functionSource);
                     functionSource = StarSuccessorCheats.Lower(function.Address, functionSource);
+                    // Caption::draw is reached both directly and through a task thunk.
+                    // Leave Caption::update running so toggling back on shows the current line.
+                    if (function.Address == 0x800AEF10)
+                    {
+                        var entry = functionSource.IndexOf("    goto loc_800AEF10;", StringComparison.Ordinal);
+                        if (entry < 0) throw new InvalidOperationException("Missing Caption::draw entry");
+                        functionSource = "namespace settings_overlay { bool SubtitlesEnabled() noexcept; }\n" +
+                            functionSource.Insert(entry, "    if (!settings_overlay::SubtitlesEnabled()) return;\n");
+                    }
                 }
                 functionSource = LowerStableDirectCalls(functionSource, traits);
                 if (s_loopPollFunctions.Count > 0 && s_loopPollFunctions.Contains(function.Address))

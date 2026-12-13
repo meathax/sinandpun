@@ -11,6 +11,7 @@ void HandleEvents(const AuroraEvent* events) noexcept;
 // Draw the options menu, HUD overlays and dialogs before each Aurora present.
 void Draw() noexcept;
 bool StartupScreenVisible() noexcept;
+bool SubtitlesEnabled() noexcept;
 void NotifyStrapInputAccepted() noexcept;
 void AdvancePresentedFrame() noexcept;
 // Put host controllers back to a neutral state before the process ends.
