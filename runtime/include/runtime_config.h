@@ -216,12 +216,13 @@ inline constexpr const char* kApplicationDirectoryName = "SinAndPunishmentRecomp
 // Folder used up to 1.0.9; migrated by MigrateLegacyApplicationData when it holds this game's data.
 inline constexpr const char* kLegacyApplicationDirectoryName = "WiiCompiled";
 
-// Portable layout. A directory holding kPortableMarkerFileName is a portable root; every piece of
-// runtime user state (Config.toml, NAND, cache, Logs) lives in <root>/UserData instead of
-// %LOCALAPPDATA%. The marker is searched for from the executable's directory upwards, which is what
-// makes an installation survive being moved or carried on removable media.
+// Portable layout. By default, every piece of runtime user state (Config.toml, NAND, Game,
+// cache, Logs) lives in <exe_dir>/UserData so the game folder is self-contained and portable.
+// A parent directory holding kPortableMarkerFileName (portable.txt) still overrides the portable
+// root, and read-only install directories fall back to %LOCALAPPDATA%.
 inline constexpr const char* kPortableMarkerFileName = "portable.txt";
 inline constexpr const char* kPortableUserDataDirectoryName = "UserData";
+inline constexpr const char* kPortableMigrationMarkerFileName = ".portable_migrated";
 
 // The installed layout puts products two levels below the root (<root>/Install/Base/game.exe). The
 // bound is deliberately small so an unrelated marker far up a drive can never capture an ordinary
@@ -460,9 +461,32 @@ inline std::optional<std::filesystem::path> ExecutableDirectory() {
 #endif
 }
 
-// The portable root this executable lives under, or nullopt for a normal installation. The answer
-// cannot change while the process runs, so it is resolved exactly once: every user-state path
-// derives from it and they must not disagree with each other.
+inline bool IsDirectoryWritable(const std::filesystem::path& directory) {
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    if (directory.empty() || !fs::is_directory(directory, ec)) {
+        return false;
+    }
+#ifdef _WIN32
+    const uint64_t pid = static_cast<uint64_t>(::GetCurrentProcessId());
+#else
+    const uint64_t pid = static_cast<uint64_t>(::getpid());
+#endif
+    const fs::path probe = directory / (".sin_write_probe_" + std::to_string(pid) + ".tmp");
+    {
+        std::ofstream test(probe, std::ios::binary | std::ios::trunc);
+        if (!test) {
+            return false;
+        }
+    }
+    fs::remove(probe, ec);
+    return true;
+}
+
+// The portable root this executable lives under, or nullopt only when the executable directory is
+// unavailable or not writable (for example a read-only system install). The answer cannot change
+// while the process runs, so it is resolved exactly once: every user-state path derives from it
+// and they must not disagree with each other.
 inline const std::optional<std::filesystem::path>& PortableRootDirectory() {
     static const std::optional<std::filesystem::path> root = []() -> std::optional<std::filesystem::path> {
         const auto executableDirectory = ExecutableDirectory();
@@ -480,6 +504,17 @@ inline const std::optional<std::filesystem::path>& PortableRootDirectory() {
                 break;
             }
             current = parent;
+        }
+        std::error_code ec;
+        const auto existingUserData = *executableDirectory / kPortableUserDataDirectoryName;
+        if (std::filesystem::is_directory(existingUserData, ec)) {
+            if (IsDirectoryWritable(existingUserData)) {
+                return *executableDirectory;
+            }
+            return std::nullopt;
+        }
+        if (IsDirectoryWritable(*executableDirectory)) {
+            return *executableDirectory;
         }
         return std::nullopt;
     }();
@@ -503,52 +538,266 @@ inline bool IsThisGamesDiscRoot(const std::filesystem::path& root) {
            std::filesystem::is_regular_file(root / "files" / "gs2.sel", ec);
 }
 
+inline std::optional<std::string> UpdateSettingText(const std::string& text, std::string_view section,
+                                                    std::string_view key, std::string_view value);
+inline std::string FormatString(std::string_view value);
+
+inline bool PathsReferToSameLocation(const std::filesystem::path& a, const std::filesystem::path& b) {
+    namespace fs = std::filesystem;
+    if (a.empty() || b.empty()) return false;
+    std::error_code ec;
+    if (fs::exists(a, ec) && fs::exists(b, ec)) {
+        const bool same = fs::equivalent(a, b, ec);
+        if (!ec) return same;
+    }
+    auto normalize = [](const fs::path& p) {
+        std::error_code normEc;
+        fs::path abs = p.is_relative() ? fs::absolute(p, normEc) : p;
+        std::string text = (normEc ? p : abs).lexically_normal().generic_string();
+        while (text.size() > 1 && text.back() == '/') {
+            text.pop_back();
+        }
+#ifdef _WIN32
+        for (char& c : text) {
+            c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        }
+#endif
+        return text;
+    };
+    return normalize(a) == normalize(b);
+}
+
+inline bool HasThisGamesNandSave(const std::filesystem::path& root) {
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    const fs::path titleDir = root / "NAND" / "title";
+    if (!fs::is_directory(titleDir, ec)) return false;
+    for (const char* hi : {"00010004", "00010000"}) {
+        for (const char* lo : {"52325645", "52325650", "5232564a", "5232564A"}) {
+            if (fs::is_directory(titleDir / hi / lo, ec)) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+inline bool IsLegacyWiiCompiledOurs(const std::filesystem::path& legacy) {
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    const fs::path legacyGame = legacy / "Game";
+    if (IsThisGamesDiscRoot(legacyGame)) return true;
+    // If Game/ belongs to another Wii title (e.g. RMCE01), never adopt this shared folder.
+    if (!DiscGameId(legacyGame).empty()) return false;
+    try {
+        std::ifstream stream(legacy / kConfigFileName, std::ios::binary);
+        if (stream) {
+            const auto data = toml::parse(stream, PathToUtf8(legacy / kConfigFileName));
+            const auto text = toml::find<std::string>(data, "paths", "dvd_root");
+            if (!text.empty()) {
+                fs::path root = PathFromUtf8(text);
+                if (root.is_relative()) root = legacy / root;
+                if (IsThisGamesDiscRoot(root)) return true;
+            }
+        }
+    } catch (...) {
+    }
+    return HasThisGamesNandSave(legacy);
+}
+
+inline bool HasMigratableUserData(const std::filesystem::path& directory) {
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    if (!fs::is_directory(directory, ec)) return false;
+    for (const char* file : {kConfigFileName, "imgui.ini", "gamecontrollerdb.txt"}) {
+        if (fs::is_regular_file(directory / file, ec)) return true;
+    }
+    for (const char* folder : {"NAND", "Game", "texture_replacements"}) {
+        if (fs::is_directory(directory / folder, ec)) return true;
+    }
+    return false;
+}
+
+inline void RewriteMigratedConfigPaths(const std::filesystem::path& configPath,
+                                       const std::filesystem::path& legacyRoot,
+                                       const std::filesystem::path& targetRoot) {
+    namespace fs = std::filesystem;
+    try {
+        std::ifstream input(configPath, std::ios::binary);
+        if (!input) return;
+        std::ostringstream buffer;
+        buffer << input.rdbuf();
+        std::string text = buffer.str();
+        input.close();
+
+        const auto data = toml::parse_str(text);
+        if (!data.contains("paths") || !data.at("paths").is_table()) return;
+        const auto& pathsTable = data.at("paths").as_table();
+
+        bool modified = false;
+        std::error_code ec;
+        auto maybeRewrite = [&](const char* key, const char* relativeTarget) {
+            auto it = pathsTable.find(key);
+            if (it == pathsTable.end() || !it->second.is_string()) return;
+            const std::string raw = it->second.as_string();
+            if (raw.empty()) return;
+            fs::path configured = PathFromUtf8(raw);
+            if (configured.is_relative()) return;
+            if (!fs::is_directory(targetRoot / relativeTarget, ec)) return;
+            if (!PathsReferToSameLocation(configured, legacyRoot / relativeTarget)) return;
+            if (const auto updated = UpdateSettingText(text, "paths", key, FormatString(relativeTarget))) {
+                text = *updated;
+                modified = true;
+            }
+        };
+        maybeRewrite("dvd_root", "Game");
+        maybeRewrite("nand_root", "NAND");
+
+        if (modified) {
+            std::ofstream output(configPath, std::ios::binary | std::ios::trunc);
+            if (output) output << text;
+        }
+    } catch (...) {
+    }
+}
+
+inline bool MigrateGameDirectory(const std::filesystem::path& legacyGame,
+                                 const std::filesystem::path& targetGame) {
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    if (!IsThisGamesDiscRoot(legacyGame) || fs::exists(targetGame, ec)) {
+        return false;
+    }
+    fs::rename(legacyGame, targetGame, ec);
+    if (!ec) {
+        return true;
+    }
+    // Cross-volume migration (e.g. C:\Users\...\AppData\Local -> D:\Games\...):
+    // copy into a temporary staging directory first so an interrupted copy never leaves a half-migrated Game/.
+    const fs::path staging = targetGame.parent_path() / "Game.migrating";
+    fs::remove_all(staging, ec);
+    ec.clear();
+    fs::copy(legacyGame, staging, fs::copy_options::recursive | fs::copy_options::skip_existing, ec);
+    if (ec) {
+        std::error_code cleanupEc;
+        fs::remove_all(staging, cleanupEc);
+        return false;
+    }
+    fs::rename(staging, targetGame, ec);
+    if (ec) {
+        std::error_code cleanupEc;
+        fs::remove_all(staging, cleanupEc);
+        return false;
+    }
+    return true;
+}
+
 // One-time move of this game's data out of the shared pre-1.0.10 "WiiCompiled" folder. Only
 // happens when that folder demonstrably belongs to this game (its Game/ or configured dvd_root
-// is an R2V disc); another port's data there is left alone. Never throws: a failed step just
-// means the player is asked for the disc again.
+// is an R2V disc, or it holds Sin & Punishment NAND saves without another game's disc); another
+// port's data there is left alone. Never throws: a failed step just means the player is asked
+// for the disc again.
 inline void MigrateLegacyApplicationData(const std::filesystem::path& directory) {
     namespace fs = std::filesystem;
     std::error_code ec;
     const fs::path legacy = directory.parent_path() / kLegacyApplicationDirectoryName;
     if (directory.empty() || fs::exists(directory, ec) || !fs::is_directory(legacy, ec)) return;
-
-    const fs::path legacyGame = legacy / "Game";
-    bool ours = IsThisGamesDiscRoot(legacyGame);
-    if (!ours) {
-        // An extracted folder configured elsewhere: [paths] dvd_root.
-        try {
-            std::ifstream stream(legacy / kConfigFileName, std::ios::binary);
-            if (stream) {
-                const auto data = toml::parse(stream, PathToUtf8(legacy / kConfigFileName));
-                const auto text = toml::find<std::string>(data, "paths", "dvd_root");
-                if (!text.empty()) {
-                    fs::path root = PathFromUtf8(text);
-                    if (root.is_relative()) root = legacy / root;
-                    ours = IsThisGamesDiscRoot(root);
-                }
-            }
-        } catch (...) {
-        }
-    }
-    if (!ours) return;
+    if (!IsLegacyWiiCompiledOurs(legacy)) return;
 
     try {
         fs::create_directories(directory);
         for (const char* file : {kConfigFileName, "imgui.ini", "gamecontrollerdb.txt"}) {
-            if (fs::is_regular_file(legacy / file, ec)) fs::copy_file(legacy / file, directory / file, ec);
+            if (fs::is_regular_file(legacy / file, ec)) {
+                fs::copy_file(legacy / file, directory / file, ec);
+            }
         }
         for (const char* folder : {"NAND", "texture_replacements"}) {
             if (fs::is_directory(legacy / folder, ec)) {
                 fs::copy(legacy / folder, directory / folder, fs::copy_options::recursive, ec);
             }
         }
-        // The extracted disc is gigabytes and is only this game's: move it (same volume) instead of copying.
-        if (IsThisGamesDiscRoot(legacyGame)) {
-            fs::rename(legacyGame, directory / "Game", ec);
-            if (!ec && fs::is_regular_file(legacy / "prepared.txt", ec)) {
-                fs::rename(legacy / "prepared.txt", directory / "prepared.txt", ec);
+        // The extracted disc is gigabytes and is only this game's: move it (same volume) or copy across volumes.
+        if (MigrateGameDirectory(legacy / "Game", directory / "Game") &&
+            fs::is_regular_file(legacy / "prepared.txt", ec)) {
+            fs::rename(legacy / "prepared.txt", directory / "prepared.txt", ec);
+            if (ec) {
+                ec.clear();
+                fs::copy_file(legacy / "prepared.txt", directory / "prepared.txt",
+                              fs::copy_options::skip_existing, ec);
             }
+        }
+        if (fs::is_regular_file(directory / kConfigFileName, ec)) {
+            RewriteMigratedConfigPaths(directory / kConfigFileName, legacy, directory);
+        }
+    } catch (...) {
+    }
+}
+
+// One-time migration of existing user data and saves from the pre-portable system AppData folder
+// (%LOCALAPPDATA%\SinAndPunishmentRecomp, or pre-1.0.10 %LOCALAPPDATA%\WiiCompiled) into the
+// portable <game_dir>/UserData folder. Existing files in target are never overwritten, and old
+// saves in AppData are copied (kept as a safe backup) rather than deleted.
+inline void MigratePortableApplicationData(const std::filesystem::path& target,
+                                           const std::filesystem::path& legacyAppData) {
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    if (target.empty()) return;
+
+    const fs::path marker = target / kPortableMigrationMarkerFileName;
+    if (fs::is_regular_file(marker, ec)) return;
+
+    fs::path source;
+    if (!legacyAppData.empty() && !PathsReferToSameLocation(target, legacyAppData) &&
+        HasMigratableUserData(legacyAppData)) {
+        source = legacyAppData;
+    } else if (!legacyAppData.empty()) {
+        const fs::path wiiCompiled = legacyAppData.parent_path() / kLegacyApplicationDirectoryName;
+        if (!PathsReferToSameLocation(target, wiiCompiled) && fs::is_directory(wiiCompiled, ec) &&
+            IsLegacyWiiCompiledOurs(wiiCompiled)) {
+            source = wiiCompiled;
+        }
+    }
+
+    try {
+        fs::create_directories(target, ec);
+        if (!source.empty()) {
+            const bool copiedConfig =
+                fs::is_regular_file(source / kConfigFileName, ec) &&
+                !fs::exists(target / kConfigFileName, ec) &&
+                fs::copy_file(source / kConfigFileName, target / kConfigFileName,
+                              fs::copy_options::skip_existing, ec);
+            for (const char* file : {"imgui.ini", "gamecontrollerdb.txt"}) {
+                if (fs::is_regular_file(source / file, ec) && !fs::exists(target / file, ec)) {
+                    fs::copy_file(source / file, target / file, fs::copy_options::skip_existing, ec);
+                }
+            }
+            if (fs::is_directory(source / "NAND", ec)) {
+                const bool targetHasNand = fs::is_directory(target / "NAND", ec);
+                const bool targetHasTitleSaves = fs::is_directory(target / "NAND" / "title", ec);
+                const bool sourceHasTitleSaves = fs::is_directory(source / "NAND" / "title", ec);
+                if (!targetHasNand || (!targetHasTitleSaves && sourceHasTitleSaves)) {
+                    fs::copy(source / "NAND", target / "NAND",
+                             fs::copy_options::recursive | fs::copy_options::skip_existing, ec);
+                }
+            }
+            if (fs::is_directory(source / "texture_replacements", ec) &&
+                !fs::exists(target / "texture_replacements", ec)) {
+                fs::copy(source / "texture_replacements", target / "texture_replacements",
+                         fs::copy_options::recursive | fs::copy_options::skip_existing, ec);
+            }
+            if (MigrateGameDirectory(source / "Game", target / "Game") &&
+                fs::is_regular_file(source / "prepared.txt", ec) &&
+                !fs::exists(target / "prepared.txt", ec)) {
+                fs::copy_file(source / "prepared.txt", target / "prepared.txt",
+                              fs::copy_options::skip_existing, ec);
+            }
+            if (copiedConfig) {
+                RewriteMigratedConfigPaths(target / kConfigFileName, source, target);
+            }
+        }
+        std::ofstream markerOut(marker, std::ios::binary | std::ios::trunc);
+        if (markerOut) {
+            markerOut << "migrated\n";
         }
     } catch (...) {
     }
@@ -572,7 +821,12 @@ inline std::filesystem::path ApplicationDataDirectory() {
         return PathFromUtf8(launcherData).lexically_normal();
     }
     if (const auto& portableRoot = PortableRootDirectory()) {
-        return *portableRoot / kPortableUserDataDirectoryName;
+        static const std::filesystem::path portableDirectory = [&] {
+            std::filesystem::path path = *portableRoot / kPortableUserDataDirectoryName;
+            MigratePortableApplicationData(path, DefaultApplicationDataDirectory());
+            return path;
+        }();
+        return portableDirectory;
     }
     static const std::filesystem::path directory = [] {
         std::filesystem::path path = DefaultApplicationDataDirectory();

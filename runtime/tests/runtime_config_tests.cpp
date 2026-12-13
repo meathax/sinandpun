@@ -310,6 +310,91 @@ int main() {
         std::ofstream(update / "sys" / "boot.bin", std::ios::binary) << "R2VE01";
         if (!Require(!RuntimeConfigFile::IsThisGamesDiscRoot(update),
                      "UPDATE partition was accepted as game data")) return 1;
+
+        // Portable mode: executable directory is writable so PortableRootDirectory() is active by default.
+        if (!Require(RuntimeConfigFile::PortableRootDirectory().has_value(),
+                     "writable executable directory should enable portable mode by default")) return 1;
+
+        // Portable migration from legacy %LOCALAPPDATA%\SinAndPunishmentRecomp into <game>/UserData.
+        {
+            const fs::path appData = base / "portable" / "LocalAppData" / RuntimeConfigFile::kApplicationDirectoryName;
+            const fs::path portableUserData = base / "portable" / "GameFolder" / RuntimeConfigFile::kPortableUserDataDirectoryName;
+            makeGame(appData / "Game", "R2VE01");
+            fs::create_directories(appData / "NAND" / "title" / "00010004" / "52325645" / "data");
+            std::ofstream(appData / "NAND" / "title" / "00010004" / "52325645" / "data" / "save.dat") << "old-save";
+            fs::create_directories(appData / "texture_replacements");
+            std::ofstream(appData / "texture_replacements" / "tex.png") << "png";
+            std::ofstream(appData / "imgui.ini") << "[Window]\n";
+            std::ofstream(appData / "prepared.txt") << "ok\n";
+            std::ofstream(appData / RuntimeConfigFile::kConfigFileName)
+                << "[paths]\ndvd_root = '" << RuntimeConfigFile::PathToUtf8(appData / "Game")
+                << "'\nnand_root = '" << RuntimeConfigFile::PathToUtf8(appData / "NAND") << "'\n";
+
+            RuntimeConfigFile::MigratePortableApplicationData(portableUserData, appData);
+
+            const fs::path migratedSave =
+                portableUserData / "NAND" / "title" / "00010004" / "52325645" / "data" / "save.dat";
+            if (!Require(fs::exists(migratedSave) &&
+                             fs::exists(appData / "NAND" / "title" / "00010004" / "52325645" / "data" / "save.dat") &&
+                             RuntimeConfigFile::DiscGameId(portableUserData / "Game") == "R2VE01" &&
+                             fs::exists(portableUserData / "prepared.txt") &&
+                             fs::exists(portableUserData / "texture_replacements" / "tex.png") &&
+                             fs::exists(portableUserData / "imgui.ini") &&
+                             fs::exists(portableUserData / RuntimeConfigFile::kPortableMigrationMarkerFileName),
+                         "portable migration did not bring legacy saves and data into the game folder")) return 1;
+
+            // Self-referencing legacy absolute paths in Config.toml are rewritten to portable relative paths.
+            std::ifstream cfgIn(portableUserData / RuntimeConfigFile::kConfigFileName, std::ios::binary);
+            const auto parsedCfg = RuntimeConfigFile::ParseConfig(cfgIn, "migrated-portable.toml");
+            if (!Require(parsedCfg.dvdRoot == std::optional<std::string>{"Game"} &&
+                             parsedCfg.nandRoot == std::optional<std::string>{"NAND"},
+                         "migrated portable Config.toml did not rewrite legacy paths to relative")) return 1;
+
+            // Once migrated, deleting UserData/NAND must not resurrect the old AppData save on next launch.
+            fs::remove_all(portableUserData / "NAND", ec);
+            RuntimeConfigFile::MigratePortableApplicationData(portableUserData, appData);
+            if (!Require(!fs::exists(portableUserData / "NAND"),
+                         "deleted portable NAND was overwritten by a repeat migration")) return 1;
+        }
+
+        // Portable migration when UserData/NAND has bootstrap files only (no title saves yet): brings in old saves without clobbering existing config.
+        {
+            const fs::path appData = base / "partial" / "LocalAppData" / RuntimeConfigFile::kApplicationDirectoryName;
+            const fs::path portableUserData = base / "partial" / "GameFolder" / RuntimeConfigFile::kPortableUserDataDirectoryName;
+            fs::create_directories(appData / "NAND" / "title" / "00010004" / "52325645" / "data");
+            std::ofstream(appData / "NAND" / "title" / "00010004" / "52325645" / "data" / "save.dat") << "old-save";
+            std::ofstream(appData / RuntimeConfigFile::kConfigFileName) << "[video]\nshow_fps = false\n";
+
+            fs::create_directories(portableUserData / "NAND" / "shared2" / "sys");
+            std::ofstream(portableUserData / "NAND" / "shared2" / "sys" / "SYSCONF") << "new-sysconf";
+            std::ofstream(portableUserData / RuntimeConfigFile::kConfigFileName) << "[video]\nshow_fps = true\n";
+
+            RuntimeConfigFile::MigratePortableApplicationData(portableUserData, appData);
+
+            std::ifstream cfgIn(portableUserData / RuntimeConfigFile::kConfigFileName, std::ios::binary);
+            const auto parsedCfg = RuntimeConfigFile::ParseConfig(cfgIn, "existing-portable.toml");
+            std::ifstream sysconfIn(portableUserData / "NAND" / "shared2" / "sys" / "SYSCONF", std::ios::binary);
+            std::string sysconfContent;
+            std::getline(sysconfIn, sysconfContent);
+            if (!Require(fs::exists(portableUserData / "NAND" / "title" / "00010004" / "52325645" / "data" / "save.dat") &&
+                             parsedCfg.showFps == std::optional<bool>{true} && sysconfContent == "new-sysconf",
+                         "partial portable migration overwrote existing files or missed old saves")) return 1;
+        }
+
+        // Portable migration falls back to pre-1.0.10 WiiCompiled when SinAndPunishmentRecomp does not exist.
+        {
+            const fs::path localAppData = base / "wii-fallback" / "LocalAppData";
+            const fs::path wiiCompiled = localAppData / RuntimeConfigFile::kLegacyApplicationDirectoryName;
+            const fs::path appData = localAppData / RuntimeConfigFile::kApplicationDirectoryName;
+            const fs::path portableUserData = base / "wii-fallback" / "GameFolder" / RuntimeConfigFile::kPortableUserDataDirectoryName;
+            fs::create_directories(wiiCompiled / "NAND" / "title" / "00010004" / "52325645" / "data");
+            std::ofstream(wiiCompiled / "NAND" / "title" / "00010004" / "52325645" / "data" / "save.dat") << "v109-save";
+
+            RuntimeConfigFile::MigratePortableApplicationData(portableUserData, appData);
+            if (!Require(fs::exists(portableUserData / "NAND" / "title" / "00010004" / "52325645" / "data" / "save.dat"),
+                         "portable migration did not fall back to pre-1.0.10 WiiCompiled saves")) return 1;
+        }
+
         fs::remove_all(base, ec);
     }
     {
