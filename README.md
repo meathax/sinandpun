@@ -1,3 +1,5 @@
+**[Visit the Sin & Punishment: Star Successor game page](https://meathax.github.io/sin-and-punishment.html)**
+
 # Sin & Punishment: Star Successor Recompiled
 
 [![Sin & Punishment: Star Successor Recompiled - gameplay video](https://img.youtube.com/vi/0c1QI-5j9Xk/maxresdefault.jpg)](https://youtu.be/0c1QI-5j9Xk)
